@@ -1,0 +1,78 @@
+name: Intraday Regime Scanner
+
+on:
+  schedule:
+    # Every 30 minutes during US RTH across EST/EDT (internal America/New_York guard enforces 09:30-16:00 ET)
+    - cron: "*/30 13-21 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      force_run:
+        description: "Bypass US RTH market-hours guard for manual verification"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: intraday-regime-scanner
+  cancel-in-progress: false
+
+jobs:
+  intraday-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout public repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 with pip cache
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Check US RTH Market-Hours Guard (America/New_York 09:30-16:00)
+        id: rth_guard
+        run: |
+          FORCE_FLAG=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_run }}" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
+          set +e
+          python -m src.drive_sync check-window --window rth $FORCE_FLAG
+          CODE=$?
+          set -e
+          if [ "$CODE" -eq 0 ]; then
+            echo "run_scan=true" >> "$GITHUB_OUTPUT"
+          elif [ "$CODE" -eq 78 ]; then
+            echo "Outside US RTH (09:30-16:00 America/New_York); skipping scan cleanly."
+            echo "run_scan=false" >> "$GITHUB_OUTPUT"
+          else
+            exit "$CODE"
+          fi
+
+      - name: Install Python dependencies
+        if: steps.rth_guard.outputs.run_scan == 'true'
+        run: pip install -r requirements.txt
+
+      - name: Pull Live State from Private Google Drive
+        if: steps.rth_guard.outputs.run_scan == 'true'
+        env:
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+        run: |
+          python -m src.drive_sync pull --target live_state --files strategy_state.json trade_journal.db
+
+      - name: Run 15m Intraday Pipeline & Rulebook v3.0 Scorer (Read-Only Weights)
+        if: steps.rth_guard.outputs.run_scan == 'true'
+        run: |
+          python -m src.data_pipeline --state live_state/strategy_state.json --out live_state/market_snapshot.json
+          python -m src.scorer_engine --mode intraday --state live_state/strategy_state.json --snapshot live_state/market_snapshot.json --live-dir live_state
+
+      - name: Push Intraday Alert Status to Private Google Drive
+        if: steps.rth_guard.outputs.run_scan == 'true'
+        env:
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+        run: |
+          python -m src.drive_sync push --source live_state --files intraday_alert.json

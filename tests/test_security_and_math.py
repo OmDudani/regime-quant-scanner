@@ -1,0 +1,313 @@
+"""
+Security, Privacy & Quantitative Math Verification Suite (tests/test_security_and_math.py).
+
+Confirms:
+1. ZERO hardcoded secrets, API keys, emails, or personal identifiers exist anywhere in tracked files.
+2. .gitignore blocks all credentials, databases, and runtime state directories.
+3. GitHub Actions workflows never git commit or git push runtime state.
+4. Rulebook v3.0 3-state weight matrices, dual watchlists, market-hours guards,
+   all 4 Hard Pre-Trade Veto Gates, account tags, intraday alert gating,
+   post-mortem grading, rolling walk-forward WFE >= 0.60, and watchlist conviction decay.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.data_pipeline import (
+    compute_adx,
+    compute_choppiness_index,
+    compute_kaufman_er,
+    compute_realized_vol,
+    compute_rvol,
+)
+from src.drive_sync import (
+    FACTOR_KEYS,
+    REPO_ROOT,
+    SEED_STATE_PATH,
+    format_et_at,
+    get_watchlists,
+    is_eod_calibration_window,
+    is_us_rth_window,
+    load_state,
+    validate_weights_vector,
+)
+from src.post_mortem_grader import grade_setup
+from src.scorer_engine import (
+    build_intraday_alert,
+    classify_account_structure,
+    classify_regime,
+    evaluate_veto_gates,
+    score_market_snapshot,
+)
+from src.walk_forward_optimizer import (
+    project_bounded_simplex,
+    run_walk_forward_calibration,
+    update_watchlist_conviction,
+)
+
+
+# ---------------------------------------------------------------------------
+# 1. Security, Secrets & Zero-PII Repository Audit
+# ---------------------------------------------------------------------------
+
+def _iter_repo_text_files():
+    skip_dirs = {".venv", "venv", ".git", "__pycache__", ".pytest_cache", "live_state", "reports"}
+    for path in REPO_ROOT.rglob("*"):
+        if any(part in skip_dirs for part in path.parts):
+            continue
+        if path.is_file() and path.suffix in {".py", ".yml", ".yaml", ".json", ".md", ".txt", ""}:
+            yield path
+
+
+def test_zero_secrets_api_keys_or_emails_in_repo():
+    secret_patterns = [
+        re.compile(r"AIza[0-9A-Za-z\-_]{20,}"),
+        re.compile(r"AQ\.[0-9A-Za-z\-_]{20,}"),
+        re.compile(r"sk-[0-9A-Za-z]{20,}"),
+        re.compile(r"ghp_[0-9A-Za-z]{20,}"),
+        re.compile(r"BEGIN\s+(RSA\s+)?PRIVATE\s+KEY"),
+        re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}"),
+    ]
+    # Obfuscated personal-context terms constructed dynamically to prevent literal leakage
+    blocked_terms = [
+        "".join(["h", "a", "l", "i", "f", "a", "x"]),
+        "".join(["t", "f", "s", "a"]),
+        "".join(["p", "l", "o", "c"]),
+        "".join(["c", "a", "n", "a", "d", "a"]),
+        "".join(["n", "o", "v", "a", " ", "s", "c", "o", "t", "i", "a"]),
+    ]
+
+    for fpath in _iter_repo_text_files():
+        content = fpath.read_text(encoding="utf-8", errors="ignore")
+        for pat in secret_patterns:
+            match = pat.search(content)
+            assert match is None, f"Potential secret/email leaked in {fpath}: {match.group(0)}"
+        low = content.lower()
+        for term in blocked_terms:
+            assert term not in low, f"Personal/location identifier '{term}' found in {fpath}"
+
+
+def test_gitignore_and_workflow_state_hygiene():
+    gi = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+    for required in (".env", "*credentials*.json", "*service_account*.json", "*.db", "*.sqlite", "live_state/", "reports/", "__pycache__/"):
+        assert required in gi, f"Missing required .gitignore entry: {required}"
+
+    # Verify workflows never git commit or git push live state
+    for wf in (REPO_ROOT / ".github" / "workflows").glob("*.yml"):
+        txt = wf.read_text(encoding="utf-8").lower()
+        assert "git commit" not in txt, f"Workflow {wf.name} must never git commit runtime state"
+        assert "git push" not in txt, f"Workflow {wf.name} must never git push runtime state"
+        assert "gdrive_service_account_json" in txt
+        assert "gdrive_folder_id" in txt
+
+
+# ---------------------------------------------------------------------------
+# 2. Seed State, Watchlists & Market-Hours DST Guards
+# ---------------------------------------------------------------------------
+
+def test_seed_weights_and_watchlists():
+    state = load_state(SEED_STATE_PATH)
+    assert state["rulebook_version"] == "3.0"
+    for reg, vec in state["weights"].items():
+        ok, msg = validate_weights_vector(vec, max_single=0.25)
+        assert ok, f"Regime {reg} failed weight validation: {msg}"
+    assert state["weights"]["stress_bear"]["sentiment"] == pytest.approx(0.05)
+
+    wl = get_watchlists(state)
+    assert len(wl["core"]) == 26
+    assert len(wl["secondary"]) == 21
+    assert wl["informational_macro_only"] == ["^NSEI", "^BSESN", "^NSEBANK", "^INDIAVIX", "INR=X"]
+    for info_sym in wl["informational_macro_only"]:
+        assert info_sym not in wl["active_tradeable"]
+
+
+def test_market_hours_and_dual_et_at_timestamps():
+    et = ZoneInfo("America/New_York")
+    # Weekday RTH inside window
+    mid_rth = datetime(2026, 12, 11, 11, 30, tzinfo=et)
+    assert is_us_rth_window(mid_rth) is True
+    assert is_eod_calibration_window(mid_rth) is False
+    ts = format_et_at(mid_rth)
+    assert "11:30 AM ET" in ts["dual_display"]
+    assert "12:30 PM AT" in ts["dual_display"]
+
+    # EOD calibration window (4:45 PM ET)
+    eod_dt = datetime(2026, 12, 11, 16, 45, tzinfo=et)
+    assert is_us_rth_window(eod_dt) is False
+    assert is_eod_calibration_window(eod_dt) is True
+
+    # Weekend rejected
+    sat = datetime(2026, 12, 12, 12, 0, tzinfo=et)
+    assert is_us_rth_window(sat) is False
+    assert is_eod_calibration_window(sat) is False
+
+
+# ---------------------------------------------------------------------------
+# 3. Indicator Math, 3-State Regime & All 4 Hard Veto Gates
+# ---------------------------------------------------------------------------
+
+def test_indicator_math():
+    n = 60
+    idx = pd.date_range("2026-01-01", periods=n, freq="B")
+    trend_c = pd.Series(100.0 + np.arange(n) * 1.4, index=idx)
+    trend_df = pd.DataFrame({"High": trend_c + 0.5, "Low": trend_c - 0.5, "Close": trend_c, "Volume": np.full(n, 1e6)}, index=idx)
+
+    chop_c = pd.Series(100.0 + np.where(np.arange(n) % 2 == 0, 1.5, -1.5), index=idx)
+    chop_df = pd.DataFrame({"High": chop_c + 1.0, "Low": chop_c - 1.0, "Close": chop_c, "Volume": np.full(n, 1e6)}, index=idx)
+
+    assert float(compute_adx(trend_df).iloc[-1]) > 40.0
+    assert float(compute_choppiness_index(trend_df).iloc[-1]) < 38.2
+    assert float(compute_kaufman_er(trend_df["Close"]).iloc[-1]) > 0.90
+    assert float(compute_choppiness_index(chop_df).iloc[-1]) > 56.0
+    assert compute_realized_vol(trend_df["Close"], 20) is not None
+    assert compute_rvol(pd.Series([100.0] * 20 + [180.0]), 20) == pytest.approx(1.8)
+
+
+def test_regime_and_all_four_veto_gates():
+    state = load_state(SEED_STATE_PATH)
+
+    r_up = classify_regime({"vix": 14.0, "vix3m": 16.5, "spy_adx_14": 28.0, "spy_chop_14": 42.0, "spy_vrp_pts": 1.5, "spy_gex_sign": "POSITIVE"}, state)
+    assert r_up.regime_key == "trend_up" and r_up.min_score_threshold == 75.0
+
+    r_bear = classify_regime({"vix": 24.0, "vix3m": 22.8, "spy_adx_14": 26.0, "spy_chop_14": 48.0, "spy_vrp_pts": 3.0, "spy_gex_sign": "NEGATIVE"}, state)
+    assert r_bear.regime_key == "stress_bear" and r_bear.sentiment_cap_active is True
+
+    r_chop = classify_regime({"vix": 15.0, "vix3m": 17.0, "spy_adx_14": 16.0, "spy_chop_14": 60.0, "spy_vrp_pts": 2.0, "spy_gex_sign": "POSITIVE"}, state)
+    assert r_chop.regime_key == "ranging_chop" and r_chop.min_score_threshold == 80.0
+
+    stress_macro = {
+        "vix": 23.8, "vix_chg_pct": -7.5, "vix3m": 22.5, "vix9d_inverted": True,
+        "smh_chg_pct": 2.2, "spy_adx_14": 26.0, "spy_chop_14": 48.0, "spy_vrp_pts": 3.0,
+        "spy_gex_sign": "NEGATIVE", "tips_10y_rising": True, "dxy_rising": True,
+    }
+    # Gate 1: Event blackout + VIX9D CB wait
+    v1 = evaluate_veto_gates("NVDA", "LONG", "BREAKOUT", 130.0, 129.0, 136.0, stress_macro, r_bear, state, {"minutes_to_tier1_event": 20})
+    assert v1.vetoed and "VETO_GATE_1_EVENT_BLACKOUT" in v1.triggered_gates
+    v1b = evaluate_veto_gates("SPY", "LONG", "BREAKOUT", 700.0, 699.0, 712.0, stress_macro, r_bear, state, {"is_central_bank_day": True, "post_presser_confirmed": False})
+    assert v1b.vetoed and "VETO_GATE_1_VIX9D_CB_WAIT" in v1b.triggered_gates
+
+    # Gate 2: Opening extension (>3% past trigger in VIX>20)
+    v2 = evaluate_veto_gates("MU", "LONG", "BREAKOUT", 104.2, 100.0, 110.0, stress_macro, r_bear, state, {"is_opening_window": True})
+    assert v2.vetoed and "VETO_GATE_2_OPENING_EXTENSION" in v2.triggered_gates
+
+    # Gate 3: GLD real yields + DXY, Index short into VIX crush + SMH squeeze, Bear contrarian retail-only
+    v3a = evaluate_veto_gates("GLD", "LONG", "PULLBACK", 250.0, 250.0, 260.0, stress_macro, r_bear, state)
+    assert v3a.vetoed and "VETO_GATE_3_GOLD_REAL_YIELD_DXY" in v3a.triggered_gates
+    v3b = evaluate_veto_gates("SPY", "SHORT", "CONTINUATION", 705.0, 702.0, 690.0, stress_macro, r_bear, state)
+    assert v3b.vetoed and "VETO_GATE_3_INDEX_SHORT_VIX_SMH" in v3b.triggered_gates
+    v3c = evaluate_veto_gates("QQQ", "LONG", "PULLBACK", 640.0, 640.0, 660.0, stress_macro, r_bear, state, {"retail_panic_only_signal": True})
+    assert v3c.vetoed and "VETO_GATE_3_BEAR_CONTRARIAN_RETAIL_ONLY" in v3c.triggered_gates
+
+    # Gate 4: Chop/high-VRP breakout banned, range-edge fade allowed
+    chop_macro = {"vix": 15.0, "vix3m": 17.0, "spy_adx_14": 16.0, "spy_chop_14": 60.0, "spy_vrp_pts": 5.0, "spy_gex_sign": "POSITIVE"}
+    v4_brk = evaluate_veto_gates("AAPL", "LONG", "BREAKOUT", 240.0, 239.0, 250.0, chop_macro, r_chop, state)
+    assert v4_brk.vetoed and "VETO_GATE_4_CHOP_OR_HIGH_VRP_BREAKOUT" in v4_brk.triggered_gates
+    v4_fade = evaluate_veto_gates("AAPL", "SHORT", "RANGE_EDGE_FADE", 240.0, 240.0, 232.0, chop_macro, r_chop, state)
+    assert not v4_fade.vetoed
+
+
+def test_account_tags_and_intraday_alert_gate():
+    state = load_state(SEED_STATE_PATH)
+    sl = classify_account_structure("SHORT", "SINGLE_LEG_LONG_PUT", 60.0, 56.0, state)
+    assert sl.account_tag == "SINGLE_LEG_ELIGIBLE" and sl.account_tier == "SINGLE_LEG_ONLY"
+    sp = classify_account_structure("LONG", "MULTI_LEG_SPREAD", 100.0, 106.0, state)
+    assert sp.account_tag == "SPREAD_MARGIN_ONLY" and sp.account_tier == "MARGIN_FX_HURDLE"
+
+    # Quiet scored payload -> CONDITION_NOT_MET
+    quiet = {"generated_at": format_et_at(), "regime": {"display_name": "Calm"}, "actionable_setups": [], "vetoed_setups": []}
+    assert build_intraday_alert(quiet) == {"status": "CONDITION_NOT_MET"}
+
+    # Confirmed post-10am trigger -> ALERT_TRIGGERED
+    active = {
+        "generated_at": format_et_at(),
+        "regime": {"display_name": "Stress"},
+        "actionable_setups": [
+            {
+                "ticker": "XLE", "direction": "SHORT", "total_score": 82.0, "rvol": 1.6,
+                "entry_trigger": 59.0, "stop_loss": 60.2, "target_1": 56.6,
+                "trigger_confirmed_post_10am": True,
+                "account_structure": {"account_tag": "SINGLE_LEG_ELIGIBLE"},
+            }
+        ],
+        "vetoed_setups": [],
+    }
+    alert = build_intraday_alert(active)
+    assert alert["status"] == "ALERT_TRIGGERED" and alert["event_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 4. Post-Mortem Grader, Walk-Forward WFE & Conviction Decay
+# ---------------------------------------------------------------------------
+
+def test_post_mortem_and_walk_forward_guardrails(tmp_path: Path):
+    # Post-mortem grading
+    s_win = {"direction": "SHORT", "entry_trigger": 59.4, "stop_loss": 60.6, "target_1": 57.0, "target_2": 55.8, "status": "ACTIVE", "veto_triggered": 0}
+    res_w = grade_setup(s_win, {"open": 59.2, "high": 59.8, "low": 56.9, "close": 57.1})
+    assert res_w["status"] == "WIN_T1" and res_w["pnl_r"] == pytest.approx(1.95)
+
+    s_veto = {"direction": "SHORT", "entry_trigger": 703.5, "stop_loss": 709.5, "target_1": 691.5, "target_2": 685.5, "status": "VETOED", "veto_triggered": 1}
+    res_v = grade_setup(s_veto, {"open": 706.0, "high": 711.0, "low": 705.0, "close": 710.0})
+    assert res_v["status"] == "VETO_SAVED" and res_v["pnl_r"] is None
+
+    # Walk-forward optimizer tests
+    st_file = tmp_path / "strategy_state.json"
+    db_file = tmp_path / "trade_journal.db"
+    log_file = tmp_path / "calibration_log.md"
+    shutil.copy2(SEED_STATE_PATH, st_file)
+
+    # Insufficient samples (< 30)
+    r_ins = run_walk_forward_calibration("stress_bear", st_file, db_file, log_file, trades=[], commit=True)
+    assert r_ins["approved"] is False and r_ins["status"] == "SKIPPED_INSUFFICIENT_SAMPLES"
+
+    # Overfitting flip -> WFE < 0.60 -> REJECTED
+    rng1 = np.random.default_rng(7)
+    t0 = datetime(2026, 6, 1)
+    bad_trades = []
+    for d in range(75):
+        sd = (t0 + timedelta(days=d)).strftime("%Y-%m-%d")
+        for _ in range(2):
+            f = {k: float(rng1.uniform(55, 92)) for k in FACTOR_KEYS}
+            pnl = (2.1 if f["vol_gex_vrp"] > 74 else -1.0) if d < 60 else (-1.0 if f["vol_gex_vrp"] > 74 else 0.2)
+            bad_trades.append({"session_date": sd, "factor_scores": f, "pnl_r": pnl})
+    r_bad = run_walk_forward_calibration("stress_bear", st_file, db_file, log_file, trades=bad_trades, commit=True)
+    assert r_bad["approved"] is False and r_bad["wfe_ratio"] < 0.60
+
+    # Persistent OOS alpha -> WFE >= 0.60 -> PROMOTED with +/-0.03 damping & sentiment <= 0.05
+    rng2 = np.random.default_rng(42)
+    good_trades = []
+    for d in range(75):
+        sd = (t0 + timedelta(days=d)).strftime("%Y-%m-%d")
+        for _ in range(2):
+            f = {k: float(rng2.uniform(60, 88)) for k in FACTOR_KEYS}
+            sig = 0.45 * f["vol_gex_vrp"] + 0.35 * f["cross_asset"] + 0.20 * f["order_flow"]
+            good_trades.append({"session_date": sd, "factor_scores": f, "pnl_r": 2.2 if sig >= 75.5 else -1.0})
+    old_w = load_state(st_file)["weights"]["stress_bear"]
+    r_ok = run_walk_forward_calibration("stress_bear", st_file, db_file, log_file, trades=good_trades, commit=True)
+    assert r_ok["approved"] is True and r_ok["wfe_ratio"] >= 0.60
+    new_st = load_state(st_file)
+    assert new_st["rulebook_version"] == "3.1"
+    new_w = new_st["weights"]["stress_bear"]
+    assert new_w["sentiment"] <= 0.05 + 1e-6
+    assert sum(new_w.values()) == pytest.approx(1.0, abs=1e-4)
+    for k in FACTOR_KEYS:
+        assert abs(new_w[k] - old_w[k]) <= 0.0301
+        assert new_w[k] <= 0.2501
+
+    # Watchlist conviction decay: secondary < 0.45 rotates to standby, core stays permanent
+    new_st["watchlist_conviction"]["VEEV"] = 0.46  # Core
+    new_st["watchlist_conviction"]["WMT"] = 0.46   # Secondary
+    st_file.write_text(json.dumps(new_st, indent=2), encoding="utf-8")
+    dec = update_watchlist_conviction({"VEEV": {}, "WMT": {}}, actionable_tickers=[], state_path=st_file, commit=True)
+    final_st = load_state(st_file)
+    assert "WMT" in dec["rotated_to_standby"] and "WMT" in final_st["watchlists"]["standby_pool"]
+    assert "VEEV" in final_st["watchlists"]["core"] and "VEEV" not in final_st["watchlists"]["standby_pool"]

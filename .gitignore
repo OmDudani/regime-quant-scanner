@@ -1,0 +1,25 @@
+# Secrets & Credentials (NEVER commit)
+.env
+.env.*
+*credentials*.json
+*service_account*.json
+*.pem
+*.key
+
+# Runtime State, Journals & Reports (stored exclusively in private Google Drive)
+*.db
+*.sqlite
+*.sqlite3
+live_state/
+reports/
+*.tmp
+
+# Python / Tooling
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.DS_Store
+Thumbs.db

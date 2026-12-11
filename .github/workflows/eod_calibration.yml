@@ -1,0 +1,88 @@
+name: EOD Post-Mortem & Walk-Forward Calibration
+
+on:
+  schedule:
+    # 4:45 PM ET across both EDT (20:45 UTC) and EST (21:45 UTC); internal America/New_York guard fires once daily
+    - cron: "45 20,21 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      force_run:
+        description: "Bypass 4:45 PM ET window guard for manual verification"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: eod-walk-forward-calibration
+  cancel-in-progress: false
+
+jobs:
+  eod-calibration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout public repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 with pip cache
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Check EOD Window Guard (America/New_York 16:30-17:15)
+        id: eod_guard
+        run: |
+          FORCE_FLAG=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_run }}" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
+          set +e
+          python -m src.drive_sync check-window --window eod $FORCE_FLAG
+          CODE=$?
+          set -e
+          if [ "$CODE" -eq 0 ]; then
+            echo "run_eod=true" >> "$GITHUB_OUTPUT"
+          elif [ "$CODE" -eq 78 ]; then
+            echo "Outside EOD calibration window (16:30-17:15 America/New_York); skipping cleanly."
+            echo "run_eod=false" >> "$GITHUB_OUTPUT"
+          else
+            exit "$CODE"
+          fi
+
+      - name: Install Python dependencies
+        if: steps.eod_guard.outputs.run_eod == 'true'
+        run: pip install -r requirements.txt
+
+      - name: Pull State & Journal from Private Google Drive
+        if: steps.eod_guard.outputs.run_eod == 'true'
+        env:
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+        run: |
+          python -m src.drive_sync pull --target live_state --files strategy_state.json trade_journal.db calibration_log.md
+
+      - name: Grade Today's Active & Vetoed Setups (Post-Mortem)
+        if: steps.eod_guard.outputs.run_eod == 'true'
+        run: |
+          python -m src.post_mortem_grader --live-dir live_state
+
+      - name: Pull EOD Snapshot & Generate Next-Session Daily Payload
+        if: steps.eod_guard.outputs.run_eod == 'true'
+        run: |
+          python -m src.data_pipeline --state live_state/strategy_state.json --out live_state/market_snapshot.json --no-intraday
+          python -m src.scorer_engine --mode eod --state live_state/strategy_state.json --snapshot live_state/market_snapshot.json --live-dir live_state --log-journal
+
+      - name: Run Rolling Walk-Forward Calibration & Watchlist Conviction Decay
+        if: steps.eod_guard.outputs.run_eod == 'true'
+        run: |
+          python -m src.walk_forward_optimizer --live-dir live_state --snapshot live_state/market_snapshot.json --daily-payload live_state/daily_payload.json
+
+      - name: Push Updated State, Journal, Log & Daily Payload to Private Google Drive
+        if: steps.eod_guard.outputs.run_eod == 'true'
+        env:
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+        run: |
+          python -m src.drive_sync push --source live_state --files strategy_state.json trade_journal.db calibration_log.md daily_payload.json

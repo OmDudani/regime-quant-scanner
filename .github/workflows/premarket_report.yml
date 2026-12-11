@@ -1,0 +1,87 @@
+name: Pre-Market Broadsheet Report
+
+on:
+  schedule:
+    # 8:00 AM ET across both EDT (12:00 UTC) and EST (13:00 UTC); internal America/New_York guard fires once daily
+    - cron: "0 12,13 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      force_run:
+        description: "Bypass 8:00 AM ET pre-market window guard for manual verification"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: premarket-broadsheet-report
+  cancel-in-progress: false
+
+jobs:
+  premarket-report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout public repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 with pip cache
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Check Pre-Market Window Guard (America/New_York 07:45-08:30)
+        id: pre_guard
+        run: |
+          FORCE="${{ inputs.force_run }}"
+          EVENT="${{ github.event_name }}"
+          python - <<'PY' > /tmp/guard_out.txt
+          import os, sys
+          from src.drive_sync import format_et_at
+          force = os.environ.get("EVENT") == "workflow_dispatch" and os.environ.get("FORCE") == "true"
+          ts = format_et_at()
+          mins = ts["et_hour"] * 60 + ts["et_minute"]
+          in_win = (ts["weekday"] < 5) and (7 * 60 + 45 <= mins <= 8 * 60 + 30)
+          ok = force or in_win
+          print("run_pre=true" if ok else "run_pre=false")
+          PY
+          cat /tmp/guard_out.txt >> "$GITHUB_OUTPUT"
+        env:
+          FORCE: ${{ inputs.force_run }}
+          EVENT: ${{ github.event_name }}
+
+      - name: Install Python dependencies
+        if: steps.pre_guard.outputs.run_pre == 'true'
+        run: pip install -r requirements.txt
+
+      - name: Pull Live Strategy State from Private Google Drive
+        if: steps.pre_guard.outputs.run_pre == 'true'
+        env:
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+        run: |
+          python -m src.drive_sync pull --target live_state --files strategy_state.json trade_journal.db
+
+      - name: Run Stage 1 Pre-Market Ingest & Rulebook v3.0 Scorer
+        if: steps.pre_guard.outputs.run_pre == 'true'
+        run: |
+          python -m src.data_pipeline --state live_state/strategy_state.json --out live_state/market_snapshot.json --no-intraday
+          python -m src.scorer_engine --mode eod --state live_state/strategy_state.json --snapshot live_state/market_snapshot.json --live-dir live_state --log-journal
+
+      - name: Run Stage 2 Free-Tier Broadsheet HTML Synthesis
+        if: steps.pre_guard.outputs.run_pre == 'true'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL_CHAIN: gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.8-flash
+        run: |
+          python -m src.report_generator --payload live_state/daily_payload.json --live-dir live_state
+
+      - name: Push Daily Payload & Broadsheet HTML to Private Google Drive
+        if: steps.pre_guard.outputs.run_pre == 'true'
+        env:
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+        run: |
+          SESSION_DATE=$(python -c "import json; print(json.load(open('live_state/daily_payload.json'))['generated_at']['session_date'])")
+          python -m src.drive_sync push --source live_state --files daily_payload.json trade_journal.db latest_broadsheet.html "preflight-tracker-${SESSION_DATE}.html"
