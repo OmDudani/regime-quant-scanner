@@ -53,7 +53,7 @@ jobs:
 
       - name: Install Python dependencies
         if: steps.eod_guard.outputs.run_eod == 'true'
-        run: pip install -r requirements.txt
+        run: pip install --retries 10 --timeout 60 -r requirements.txt
 
       - name: Pull State & Journal from Private Google Drive
         if: steps.eod_guard.outputs.run_eod == 'true'
