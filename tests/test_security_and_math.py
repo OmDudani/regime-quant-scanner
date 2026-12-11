@@ -334,3 +334,45 @@ def test_model_feedback_enrichment_triggers_veto_gates():
     assert ctx["is_central_bank_day"] is True
     assert ctx["retail_panic_only_signal"] is True
 
+
+def test_simulated_5000_portfolio_ledger(tmp_path: Path):
+    from src.drive_sync import get_db_connection, init_journal_db
+    from src.post_mortem_grader import compute_simulated_portfolio_ledger
+
+    db = tmp_path / "sim.db"
+    init_journal_db(db)
+    conn = get_db_connection(db)
+    try:
+        rows = [
+            ("T1", "2026-12-10", "t", "t", "SPY", "SHORT", "CONTINUATION", "SINGLE_LEG_ELIGIBLE", "WIN_T1", "stress_bear", 86.0, "{}", 700.0, 704.0, 692.0, 688.0, 2.0, 0, "[]", 692.0, 1.95, 0.05, 2.0, -0.2, "t", "Hit T1"),
+            ("T2", "2026-12-10", "t", "t", "AVGO", "LONG", "BREAKOUT", "SINGLE_LEG_ELIGIBLE", "STOPPED_OUT", "stress_bear", 79.0, "{}", 325.0, 315.0, 345.0, 355.0, 2.0, 0, "[]", 315.0, -1.05, 0.05, 0.5, -1.1, "t", "Stopped"),
+            ("T3", "2026-12-10", "t", "t", "QQQ", "SHORT", "CONTINUATION", "SINGLE_LEG_ELIGIBLE", "VETO_SAVED", "stress_bear", 77.0, "{}", 635.0, 641.0, 623.0, 617.0, 2.0, 1, "[]", 642.0, None, 0.0, 0.0, -1.2, "t", "Veto saved"),
+        ]
+        conn.executemany(
+            """INSERT INTO setups (
+                setup_uid, session_date, created_at_et, created_at_at, ticker, direction,
+                setup_style, account_tag, status, regime, total_score, factor_scores_json,
+                entry_trigger, stop_loss, target_1, target_2, rr_ratio, veto_triggered,
+                veto_reasons_json, exit_price, pnl_r, slippage_r, max_favorable_r,
+                max_adverse_r, graded_at_et, post_mortem_notes
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    ledger = compute_simulated_portfolio_ledger(db, starting_capital=5000.0, risk_pct_per_trade=0.02)
+    assert ledger["starting_capital_usd"] == 5000.0
+    assert ledger["total_suggested"] == 3
+    assert ledger["long_suggested"] == 1
+    assert ledger["short_suggested"] == 2
+    assert ledger["resolved_trades"] == 2
+    assert ledger["win_rate_pct"] == pytest.approx(50.0)
+    assert ledger["veto_saved"] == 1
+    assert ledger["current_equity_usd"] > 5000.0
+    assert ledger["total_profit_usd"] > 0.0
+    assert ledger["last_session_date"] == "2026-12-10"
+    assert len(ledger["last_session_setups"]) == 3
+
+

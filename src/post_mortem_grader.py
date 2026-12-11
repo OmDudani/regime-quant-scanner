@@ -237,6 +237,165 @@ def grade_open_setups(
     return {"session_date": target_date, "graded_count": len(results), "skipped": skipped, "results": results}
 
 
+def compute_simulated_portfolio_ledger(
+    db_path: Path,
+    starting_capital: float = 5000.0,
+    risk_pct_per_trade: float = 0.02,
+    max_position_pct: float = 0.35,
+) -> Dict[str, Any]:
+    """
+    Compute cumulative $5,000 simulated trading ledger & prior-session setup results
+    strictly from trade_journal.db using fixed-fractional position sizing (2% risk/trade,
+    capped at 35% notional allocation per trade).
+    """
+    init_journal_db(db_path)
+    conn = get_db_connection(db_path)
+    try:
+        all_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM setups ORDER BY session_date ASC, id ASC"
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+
+    resolved_statuses = {"WIN_T2", "WIN_T1", "PARTIAL_WIN", "BREAKEVEN", "STOPPED_OUT"}
+    equity = float(starting_capital)
+    peak_equity = equity
+    max_dd_usd = 0.0
+    max_dd_r = 0.0
+    cum_r = 0.0
+    peak_r = 0.0
+
+    total_suggested = len(all_rows)
+    long_suggested = sum(1 for r in all_rows if str(r.get("direction", "")).upper() == "LONG")
+    short_suggested = sum(1 for r in all_rows if str(r.get("direction", "")).upper() == "SHORT")
+    vetoed_total = sum(1 for r in all_rows if r.get("veto_triggered") or str(r.get("status", "")).startswith("VETO"))
+    veto_saved = sum(1 for r in all_rows if r.get("status") == "VETO_SAVED")
+    veto_missed = sum(1 for r in all_rows if r.get("status") == "VETO_MISSED")
+    active_open = sum(1 for r in all_rows if r.get("status") == "ACTIVE")
+
+    wins = 0
+    losses = 0
+    gross_win_usd = 0.0
+    gross_loss_usd = 0.0
+    resolved_pnls_r: List[float] = []
+    long_wins = 0
+    long_resolved = 0
+    short_wins = 0
+    short_resolved = 0
+
+    enriched_rows: List[Dict[str, Any]] = []
+    for r in all_rows:
+        entry = float(r.get("entry_trigger") or 0.0)
+        stop = float(r.get("stop_loss") or 0.0)
+        # Fixed-fractional R-sizing for a $5,000 account (options / fractional allocation):
+        # 2.0% equity risk allotted per 1R trade; notional sleeve capped at max_position_pct (25%)
+        risk_budget_usd = round(equity * risk_pct_per_trade, 2)
+        stop_dist_pct = abs(entry - stop) / max(entry, 1e-6) if entry > 0 else 0.05
+        ideal_notional = round(risk_budget_usd / max(stop_dist_pct, 0.01), 2)
+        allocated_capital_usd = round(min(ideal_notional, equity * max_position_pct), 2)
+        effective_risk_usd = risk_budget_usd
+
+        status = str(r.get("status", ""))
+        pnl_r = r.get("pnl_r")
+        pnl_usd: Optional[float] = None
+
+        if status in resolved_statuses and pnl_r is not None:
+            pr = float(pnl_r)
+            pnl_usd = round(effective_risk_usd * pr, 2)
+            equity = round(equity + pnl_usd, 2)
+            cum_r = round(cum_r + pr, 4)
+            peak_equity = max(peak_equity, equity)
+            peak_r = max(peak_r, cum_r)
+            max_dd_usd = max(max_dd_usd, round(peak_equity - equity, 2))
+            max_dd_r = max(max_dd_r, round(peak_r - cum_r, 4))
+            resolved_pnls_r.append(pr)
+
+            is_long = str(r.get("direction", "")).upper() == "LONG"
+            if is_long:
+                long_resolved += 1
+            else:
+                short_resolved += 1
+
+            if pr > 0:
+                wins += 1
+                gross_win_usd += pnl_usd
+                if is_long:
+                    long_wins += 1
+                else:
+                    short_wins += 1
+            elif pr < 0:
+                losses += 1
+                gross_loss_usd += abs(pnl_usd)
+
+        enriched_rows.append(
+            {
+                "setup_uid": r.get("setup_uid"),
+                "session_date": r.get("session_date"),
+                "ticker": r.get("ticker"),
+                "direction": r.get("direction"),
+                "status": status,
+                "total_score": r.get("total_score"),
+                "entry_trigger": entry,
+                "stop_loss": stop,
+                "target_1": r.get("target_1"),
+                "exit_price": r.get("exit_price"),
+                "allocated_capital_usd": allocated_capital_usd,
+                "risk_allotted_usd": effective_risk_usd,
+                "pnl_r": pnl_r,
+                "pnl_usd": pnl_usd,
+                "notes": r.get("post_mortem_notes"),
+            }
+        )
+
+    n_resolved = len(resolved_pnls_r)
+    win_rate_pct = round((wins / n_resolved) * 100.0, 1) if n_resolved > 0 else 0.0
+    profit_factor = (
+        round(gross_win_usd / gross_loss_usd, 2)
+        if gross_loss_usd > 1e-6
+        else (round(gross_win_usd / 100.0, 2) if gross_win_usd > 0 else 0.0)
+    )
+    avg_r = round(sum(resolved_pnls_r) / n_resolved, 3) if n_resolved > 0 else 0.0
+    total_profit_usd = round(equity - starting_capital, 2)
+    total_profit_pct = round((total_profit_usd / starting_capital) * 100.0, 2) if starting_capital > 0 else 0.0
+
+    # Identify most recent session with setups for "Last Session Setups & Results"
+    dates = sorted({r["session_date"] for r in enriched_rows if r.get("session_date")})
+    last_date = dates[-1] if dates else None
+    last_session_setups = [r for r in enriched_rows if r["session_date"] == last_date] if last_date else []
+
+    return {
+        "starting_capital_usd": round(starting_capital, 2),
+        "current_equity_usd": round(equity, 2),
+        "total_profit_usd": total_profit_usd,
+        "total_profit_pct": total_profit_pct,
+        "risk_pct_per_trade": round(risk_pct_per_trade * 100.0, 2),
+        "next_trade_risk_usd": round(equity * risk_pct_per_trade, 2),
+        "max_position_alloc_usd": round(equity * max_position_pct, 2),
+        "total_suggested": total_suggested,
+        "long_suggested": long_suggested,
+        "short_suggested": short_suggested,
+        "active_open": active_open,
+        "resolved_trades": n_resolved,
+        "wins": wins,
+        "losses": losses,
+        "win_rate_pct": win_rate_pct,
+        "long_win_rate_pct": round((long_wins / long_resolved) * 100.0, 1) if long_resolved > 0 else 0.0,
+        "short_win_rate_pct": round((short_wins / short_resolved) * 100.0, 1) if short_resolved > 0 else 0.0,
+        "profit_factor": profit_factor,
+        "avg_expectancy_r": avg_r,
+        "max_drawdown_usd": round(max_dd_usd, 2),
+        "max_drawdown_r": round(max_dd_r, 3),
+        "vetoed_total": vetoed_total,
+        "veto_saved": veto_saved,
+        "veto_missed": veto_missed,
+        "last_session_date": last_date,
+        "last_session_setups": last_session_setups,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="EOD Post-Mortem Grader")
     parser.add_argument("--live-dir", type=Path, default=DEFAULT_LIVE_DIR)

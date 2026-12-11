@@ -752,6 +752,11 @@ def main() -> int:
             conn.close()
 
     if args.mode in {"eod", "both"}:
+        from src.post_mortem_grader import compute_simulated_portfolio_ledger
+
+        scored["simulated_portfolio_ledger"] = compute_simulated_portfolio_ledger(
+            db_path=db_path, starting_capital=5000.0, risk_pct_per_trade=0.02
+        )
         daily_out = args.live_dir / "daily_payload.json"
         daily_out.write_text(json.dumps(scored, indent=2), encoding="utf-8")
         print(f"Wrote {daily_out} | Regime: {scored['regime']['display_name']} | Counts: {scored['summary_counts']}")
