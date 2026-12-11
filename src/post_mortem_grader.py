@@ -220,6 +220,20 @@ def grade_open_setups(
     finally:
         conn.close()
 
+    if commit and results:
+        log_path = db_path.parent / "calibration_log.md"
+        if not log_path.exists():
+            log_path.write_text("# Walk-Forward Calibration & Post-Mortem Log\n\n---\n\n", encoding="utf-8")
+        lines = [f"## {target_date} · Session Post-Mortem Recap ({ts['dual_display']})\n"]
+        for r in results:
+            r_txt = f"{r['pnl_r']:+.2f}R" if r["pnl_r"] is not None else "N/A (Veto Audit)"
+            lines.append(
+                f"- **`{r['ticker']}`** (`{r['previous_status']}` -> **`{r['new_status']}`**, PnL: `{r_txt}`): {r['notes']}\n"
+            )
+        lines.append("\n---\n\n")
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.writelines(lines)
+
     return {"session_date": target_date, "graded_count": len(results), "skipped": skipped, "results": results}
 
 
