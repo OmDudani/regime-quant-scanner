@@ -311,3 +311,26 @@ def test_post_mortem_and_walk_forward_guardrails(tmp_path: Path):
     final_st = load_state(st_file)
     assert "WMT" in dec["rotated_to_standby"] and "WMT" in final_st["watchlists"]["standby_pool"]
     assert "VEEV" in final_st["watchlists"]["core"] and "VEEV" not in final_st["watchlists"]["standby_pool"]
+
+
+def test_model_feedback_enrichment_triggers_veto_gates():
+    from src.scorer_engine import parse_model_feedback_context
+
+    et = ZoneInfo("America/New_York")
+    now = datetime(2026, 12, 16, 8, 15, tzinfo=et)
+    fb = {
+        "event_calendar": {
+            "tier1_events_et": ["2026-12-16T08:30:00-05:00"],
+            "is_central_bank_day": True,
+            "post_presser_confirmed": False,
+        },
+        "sentiment_enrichment": {
+            "retail_panic_only_signal": True,
+            "institutional_flow_or_vix_crush_confirmed": False,
+        },
+    }
+    ctx = parse_model_feedback_context(fb, now_et=now)
+    assert ctx["minutes_to_tier1_event"] == pytest.approx(15.0)
+    assert ctx["is_central_bank_day"] is True
+    assert ctx["retail_panic_only_signal"] is True
+

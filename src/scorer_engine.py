@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional
 from src.data_pipeline import fetch_market_snapshot
 from src.drive_sync import (
     DEFAULT_LIVE_DIR,
+    ET_TZ,
     FACTOR_KEYS,
     SEED_STATE_PATH,
     format_et_at,
@@ -33,6 +34,57 @@ from src.drive_sync import (
     is_post_10am_et,
     load_state,
 )
+
+
+def parse_model_feedback_context(
+    feedback: Optional[Dict[str, Any]],
+    now_et: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """
+    Convert verified non-weight enrichment from model_feedback.json (event calendar,
+    central-bank flags, sentiment gauges, international enrichment, catalyst dates)
+    into deterministic runtime_context for Veto Gates #1 and #3.
+    Never modifies numerical factor weights.
+    """
+    if not feedback or not isinstance(feedback, dict):
+        return {}
+
+    dt_now = (
+        now_et.astimezone(ET_TZ)
+        if (now_et and now_et.tzinfo)
+        else datetime.now(ET_TZ)
+    )
+    cal = feedback.get("event_calendar") or {}
+    sent = feedback.get("sentiment_enrichment") or {}
+
+    min_mins: Optional[float] = None
+    for raw_ts in cal.get("tier1_events_et") or []:
+        try:
+            ev_dt = datetime.fromisoformat(str(raw_ts))
+            if ev_dt.tzinfo is None:
+                ev_dt = ev_dt.replace(tzinfo=ET_TZ)
+            else:
+                ev_dt = ev_dt.astimezone(ET_TZ)
+            diff_mins = abs((ev_dt - dt_now).total_seconds()) / 60.0
+            if min_mins is None or diff_mins < min_mins:
+                min_mins = round(diff_mins, 1)
+        except Exception:
+            continue
+
+    ctx: Dict[str, Any] = {
+        "is_central_bank_day": bool(cal.get("is_central_bank_day", False)),
+        "post_presser_confirmed": bool(cal.get("post_presser_confirmed", False)),
+        "retail_panic_only_signal": bool(sent.get("retail_panic_only_signal", False)),
+        "institutional_flow_or_vix_crush_confirmed": bool(
+            sent.get("institutional_flow_or_vix_crush_confirmed", False)
+        ),
+        "catalyst_dates": feedback.get("catalyst_dates") or {},
+        "india_enrichment": feedback.get("india_enrichment") or {},
+        "sentiment_enrichment": sent,
+    }
+    if min_mins is not None:
+        ctx["minutes_to_tier1_event"] = min_mins
+    return ctx
 
 
 @dataclass
@@ -658,6 +710,7 @@ def main() -> int:
     parser.add_argument("--state", type=Path, default=SEED_STATE_PATH)
     parser.add_argument("--snapshot", type=Path, default=None)
     parser.add_argument("--live-dir", type=Path, default=DEFAULT_LIVE_DIR)
+    parser.add_argument("--feedback", type=Path, default=None, help="Optional path to model_feedback.json")
     parser.add_argument("--log-journal", action="store_true")
     parser.add_argument("--no-gex", action="store_true")
     args = parser.parse_args()
@@ -668,7 +721,24 @@ def main() -> int:
     else:
         snapshot = fetch_market_snapshot(state, include_options_gex=not args.no_gex, include_intraday=True)
 
-    scored = score_market_snapshot(snapshot, state)
+    fb_path = args.feedback or (args.live_dir / "model_feedback.json")
+    fb_data = None
+    if fb_path.exists():
+        try:
+            fb_data = json.loads(fb_path.read_text(encoding="utf-8"))
+        except Exception:
+            fb_data = None
+    runtime_ctx = parse_model_feedback_context(fb_data)
+
+    scored = score_market_snapshot(snapshot, state, runtime_context=runtime_ctx)
+    if fb_data:
+        scored["model_feedback_enrichment"] = {
+            "updated_at_et": fb_data.get("updated_at_et"),
+            "event_calendar": fb_data.get("event_calendar", {}),
+            "sentiment_enrichment": fb_data.get("sentiment_enrichment", {}),
+            "india_enrichment": fb_data.get("india_enrichment", {}),
+            "catalyst_dates": fb_data.get("catalyst_dates", {}),
+        }
     args.live_dir.mkdir(parents=True, exist_ok=True)
     db_path = args.live_dir / "trade_journal.db"
 

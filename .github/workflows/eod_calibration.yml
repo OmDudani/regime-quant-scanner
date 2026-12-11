@@ -61,7 +61,7 @@ jobs:
           GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
           GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
         run: |
-          python -m src.drive_sync pull --target live_state --files strategy_state.json trade_journal.db calibration_log.md
+          python -m src.drive_sync pull --target live_state --files strategy_state.json trade_journal.db calibration_log.md model_feedback.json
 
       - name: Grade Today's Active & Vetoed Setups (Post-Mortem)
         if: steps.eod_guard.outputs.run_eod == 'true'
