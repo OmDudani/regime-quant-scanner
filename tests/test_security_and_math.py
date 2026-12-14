@@ -376,3 +376,46 @@ def test_simulated_5000_portfolio_ledger(tmp_path: Path):
     assert len(ledger["last_session_setups"]) == 3
 
 
+def test_cloud_backup_email_dedup_and_cover_note(tmp_path: Path, monkeypatch):
+    from src.email_backup import build_plain_cover_note, send_backup_email, should_send_cloud_backup
+
+    # Primary already delivered today -> skip backup (zero duplicates)
+    ok, code = should_send_cloud_backup("2026-12-14", {"session_date": "2026-12-14"}, force=False)
+    assert ok is False and code == "PRIMARY_ALREADY_DELIVERED_SKIPPING_BACKUP"
+
+    # Primary missed (stale session_date) -> trigger cloud backup
+    ok2, code2 = should_send_cloud_backup("2026-12-14", {"session_date": "2026-12-11"}, force=False)
+    assert ok2 is True and code2 == "PRIMARY_NOT_DETECTED_SENDING_CLOUD_BACKUP"
+
+    # Forced backup send overrides dedup
+    ok3, code3 = should_send_cloud_backup("2026-12-14", {"session_date": "2026-12-14"}, force=True)
+    assert ok3 is True and code3 == "FORCED_BACKUP_SEND"
+
+    # Cover note stays short plain text (never full HTML)
+    sample_payload = {
+        "rulebook_version": "3.0",
+        "generated_at": {"session_date": "2026-12-14", "dual_display": "Mon, Dec 14, 2026 09:05 AM ET / 10:05 AM AT"},
+        "regime": {"display_name": "State 2: Stress / Bear-Trend"},
+        "macro": {"vix": 23.2, "vix_term_structure": "CONTANGO", "spy_adx_14": 30.1, "spy_chop_14": 45.7, "spy_gex_sign": "POSITIVE"},
+        "summary_counts": {"actionable_passed": 5, "hard_vetoed": 0},
+        "actionable_setups": [{"ticker": "JPM", "direction": "SHORT", "total_score": 80.3}],
+        "simulated_portfolio_ledger": {"current_equity_usd": 5024.6, "total_profit_pct": 0.49, "win_rate_pct": 60.0, "profit_factor": 2.02},
+    }
+    subj, body = build_plain_cover_note(sample_payload)
+    assert "2026-12-14" in subj and "<html" not in body.lower() and "$5,024.60" in body
+
+    # Missing SMTP secrets -> clean non-failing skip
+    pfile = tmp_path / "daily_payload.json"
+    fbfile = tmp_path / "model_feedback.json"
+    pdf_file = tmp_path / "backup.pdf"
+    pfile.write_text(json.dumps(sample_payload), encoding="utf-8")
+    fbfile.write_text(json.dumps({"session_date": "2026-12-11"}), encoding="utf-8")
+    pdf_file.write_bytes(b"%PDF-1.4 mock")
+    monkeypatch.delenv("BACKUP_SMTP_EMAIL", raising=False)
+    monkeypatch.delenv("BACKUP_SMTP_APP_PASSWORD", raising=False)
+    monkeypatch.delenv("BACKUP_RECIPIENT_EMAIL", raising=False)
+    res = send_backup_email(pfile, pdf_file, fbfile)
+    assert res["sent"] is False and res["status"] == "SKIPPED_SMTP_SECRETS_NOT_CONFIGURED"
+
+
+

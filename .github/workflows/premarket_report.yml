@@ -1,13 +1,20 @@
-name: Pre-Market Broadsheet Report
+name: Pre-Market Broadsheet Report & Cloud Backup
 
 on:
   schedule:
-    # 8:00 AM ET across both EDT (12:00 UTC) and EST (13:00 UTC); internal America/New_York guard fires once daily
-    - cron: "0 12,13 * * 1-5"
+    # Pre-market quant refresh (~8:30 AM ET / 9:30 AM AT) & Cloud Backup check (~9:05 AM ET / 10:05 AM AT)
+    # Covers both EDT (UTC-4) and EST (UTC-5); internal America/New_York guards enforce exact windows.
+    - cron: "30 12,13 * * 1-5"
+    - cron: "5 13,14 * * 1-5"
   workflow_dispatch:
     inputs:
       force_run:
-        description: "Bypass 8:00 AM ET pre-market window guard for manual verification"
+        description: "Bypass pre-market window guard for manual verification"
+        required: false
+        default: false
+        type: boolean
+      force_backup_email:
+        description: "Force sending the cloud backup PDF email (bypasses dedup check)"
         required: false
         default: false
         type: boolean
@@ -19,7 +26,7 @@ concurrency:
 jobs:
   premarket-report:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - name: Checkout public repository
         uses: actions/checkout@v4
@@ -31,24 +38,27 @@ jobs:
           cache: "pip"
           cache-dependency-path: requirements.txt
 
-      - name: Check Pre-Market Window Guard (America/New_York 07:45-08:30)
+      - name: Check Pre-Market & Cloud-Backup Window Guard (America/New_York 07:45-09:30)
         id: pre_guard
         run: |
-          FORCE="${{ inputs.force_run }}"
-          EVENT="${{ github.event_name }}"
           python - <<'PY' > /tmp/guard_out.txt
-          import os, sys
+          import os
           from src.drive_sync import format_et_at
           force = os.environ.get("EVENT") == "workflow_dispatch" and os.environ.get("FORCE") == "true"
+          force_email = os.environ.get("EVENT") == "workflow_dispatch" and os.environ.get("FORCE_EMAIL") == "true"
           ts = format_et_at()
           mins = ts["et_hour"] * 60 + ts["et_minute"]
-          in_win = (ts["weekday"] < 5) and (7 * 60 + 45 <= mins <= 8 * 60 + 30)
-          ok = force or in_win
-          print("run_pre=true" if ok else "run_pre=false")
+          # Broad pre-market refresh window: 07:45 AM - 09:30 AM ET (08:45 AM - 10:30 AM AT)
+          in_pre = (ts["weekday"] < 5) and (7 * 60 + 45 <= mins <= 9 * 60 + 30)
+          # Cloud backup email window: 09:00 AM - 09:30 AM ET (10:00 AM - 10:30 AM AT) — 15+ mins after primary 9:45 AM AT run
+          in_backup = (ts["weekday"] < 5) and (9 * 60 <= mins <= 9 * 60 + 30)
+          print("run_pre=" + ("true" if (force or in_pre) else "false"))
+          print("run_backup_email=" + ("true" if (force_email or in_backup) else "false"))
           PY
           cat /tmp/guard_out.txt >> "$GITHUB_OUTPUT"
         env:
           FORCE: ${{ inputs.force_run }}
+          FORCE_EMAIL: ${{ inputs.force_backup_email }}
           EVENT: ${{ github.event_name }}
 
       - name: Install Python dependencies
@@ -61,7 +71,29 @@ jobs:
           GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
           GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
         run: |
-          python -m src.drive_sync pull --target live_state --files strategy_state.json trade_journal.db model_feedback.json
+          python -m src.drive_sync pull --target live_state --files strategy_state.json trade_journal.db model_feedback.json calibration_log.md
+
+      - name: Grade Pending Prior-Session Setups (If Any Missed EOD)
+        if: steps.pre_guard.outputs.run_pre == 'true'
+        run: |
+          python - <<'PY'
+          import sqlite3, subprocess, sys
+          from pathlib import Path
+          from src.drive_sync import format_et_at
+          today = format_et_at()["session_date"]
+          db = Path("live_state/trade_journal.db")
+          if db.exists():
+              conn = sqlite3.connect(str(db))
+              dates = [r[0] for r in conn.execute(
+                  "SELECT DISTINCT session_date FROM setups WHERE status IN ('ACTIVE','VETOED') AND session_date < ? ORDER BY session_date ASC",
+                  (today,),
+              ).fetchall()]
+              conn.close()
+              for dt in dates:
+                  subprocess.run([sys.executable, "-m", "src.post_mortem_grader", "--live-dir", "live_state", "--date", dt], check=True)
+              if dates:
+                  subprocess.run([sys.executable, "-m", "src.walk_forward_optimizer", "--live-dir", "live_state"], check=True)
+          PY
 
       - name: Run Stage 1 Pre-Market Ingest & Rulebook v3.0 Scorer
         if: steps.pre_guard.outputs.run_pre == 'true'
@@ -83,4 +115,20 @@ jobs:
           GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
           GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
         run: |
-          python -m src.drive_sync push --source live_state --files daily_payload.json trade_journal.db latest_broadsheet.html
+          python -m src.drive_sync push --source live_state --files daily_payload.json trade_journal.db calibration_log.md strategy_state.json latest_broadsheet.html
+
+      - name: Build Cloud Backup PDF & Send Deduplicated Email (Only If Primary Runner Missed)
+        if: steps.pre_guard.outputs.run_pre == 'true' && steps.pre_guard.outputs.run_backup_email == 'true'
+        env:
+          BACKUP_SMTP_EMAIL: ${{ secrets.BACKUP_SMTP_EMAIL }}
+          BACKUP_SMTP_APP_PASSWORD: ${{ secrets.BACKUP_SMTP_APP_PASSWORD }}
+          BACKUP_RECIPIENT_EMAIL: ${{ secrets.BACKUP_RECIPIENT_EMAIL }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+          FORCE_EMAIL: ${{ inputs.force_backup_email }}
+        run: |
+          python -m src.pdf_builder --html live_state/latest_broadsheet.html --pdf live_state/backup_report.pdf
+          if [ "$FORCE_EMAIL" = "true" ]; then
+            python -m src.email_backup --payload live_state/daily_payload.json --pdf live_state/backup_report.pdf --feedback live_state/model_feedback.json --force
+          else
+            python -m src.email_backup --payload live_state/daily_payload.json --pdf live_state/backup_report.pdf --feedback live_state/model_feedback.json
+          fi
