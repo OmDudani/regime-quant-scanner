@@ -48,10 +48,10 @@ jobs:
           force_email = os.environ.get("EVENT") == "workflow_dispatch" and os.environ.get("FORCE_EMAIL") == "true"
           ts = format_et_at()
           mins = ts["et_hour"] * 60 + ts["et_minute"]
-          # Broad pre-market refresh window: 07:45 AM - 09:30 AM ET (08:45 AM - 10:30 AM AT)
-          in_pre = (ts["weekday"] < 5) and (7 * 60 + 45 <= mins <= 9 * 60 + 30)
-          # Cloud backup email window: 09:00 AM - 09:30 AM ET (10:00 AM - 10:30 AM AT) — 15+ mins after primary 9:45 AM AT run
-          in_backup = (ts["weekday"] < 5) and (9 * 60 <= mins <= 9 * 60 + 30)
+          # Broad pre-market/morning refresh window: 07:30 AM - 12:30 PM ET (absorbs GitHub free-tier cron delays)
+          in_pre = (ts["weekday"] < 5) and (7 * 60 + 30 <= mins <= 12 * 60 + 30)
+          # Cloud backup email window: 09:00 AM - 12:30 PM ET (10:00 AM - 01:30 PM AT) — deduplicated via model_feedback.json
+          in_backup = (ts["weekday"] < 5) and (9 * 60 <= mins <= 12 * 60 + 30)
           print("run_pre=" + ("true" if (force or in_pre) else "false"))
           print("run_backup_email=" + ("true" if (force_email or in_backup) else "false"))
           PY
