@@ -36,6 +36,11 @@ from src.drive_sync import (
 )
 
 
+# 24-hour global spot/crypto assets excluded from 09:30 ET equity intraday triggers
+# (retained strictly for cross-asset macro context; empirically 0/12 positive quarters on 09:30 ET ORB).
+PERMANENT_24H_MACRO_ASSETS = {"GLD", "SLV", "IBIT", "BTC-USD", "GC=F"}
+
+
 def parse_model_feedback_context(
     feedback: Optional[Dict[str, Any]],
     now_et: Optional[datetime] = None,
@@ -187,11 +192,11 @@ def classify_regime(macro: Dict[str, Any], state: Dict[str, Any]) -> RegimeAsses
             rationale=rationale,
         )
 
-    rationale.append(f"Transitional structure (VIX={vix}, ADX={adx}, CHOP={chop}); applying Baseline weights.")
+    rationale.append(f"Transitional structure (VIX={vix}, ADX={adx}, CHOP={chop}); applying Baseline weights (80/100 bar).")
     return RegimeAssessment(
         regime_key="baseline",
         display_name="Baseline / Transitional",
-        min_score_threshold=float(thresholds["trend_up"]),
+        min_score_threshold=float(thresholds.get("baseline", thresholds["ranging_chop"])),
         min_rr_ratio=float(thresholds["min_rr_ratio"]),
         directional_breakouts_allowed=True,
         sentiment_cap_active=False,
@@ -288,6 +293,20 @@ def evaluate_veto_gates(
         triggered.append("VETO_GATE_3_BEAR_CONTRARIAN_RETAIL_ONLY")
         reasons.append("Veto Gate 3: Contrarian Bear-Trend long blocked on retail panic alone without institutional or VIX-crush confirmation.")
 
+    # Veto Gate 3B: Auction Gap-Alignment Guard (walk-forward validated; aligned with Cockpit Gate #1)
+    # Enforced whenever live pre-market or RTH opening gap is available on directional setups.
+    if bool(ctx.get("enforce_gap_alignment", False)) and setup_style.upper() != "RANGE_EDGE_FADE":
+        gap_pct_val = ctx.get("gap_pct")
+        min_gap = float(cfg.get("min_aligned_gap_pct", 0.15))
+        if gap_pct_val is not None:
+            gp = float(gap_pct_val)
+            gap_aligned = (gp >= min_gap) if d_upper == "LONG" else (gp <= -min_gap)
+            if not gap_aligned:
+                triggered.append("VETO_GATE_3B_AUCTION_GAP_MISMATCH")
+                reasons.append(
+                    f"Veto Gate 3B: Opening gap ({gp:+.2f}%) does not confirm {d_upper} auction imbalance (requires {'+' if d_upper == 'LONG' else '-'}{min_gap:.2f}%)."
+                )
+
     # Veto Gate 4: Ranging/Chop & High-VRP Breakout Gate
     chop_gate = bool(
         adx is not None
@@ -369,8 +388,10 @@ def _compute_ten_factors(
     sma20 = float(feat.get("sma_20") or price)
     sma50 = float(feat.get("sma_50") or price)
     vix = float(macro.get("vix") or 18.0)
+    vix_chg = float(macro.get("vix_chg_pct") or 0.0)
     vix_ratio = float(macro.get("vix_ratio") or 0.95)
     vrp = macro.get("spy_vrp_pts")
+    gex_pos = str(macro.get("spy_gex_sign", "")).upper().startswith("POSITIVE")
     rsp_chg = float(macro.get("rsp_chg_pct") or 0.0)
     hyg_chg = float(macro.get("hyg_chg_pct") or 0.0)
     dxy_chg = float(macro.get("dxy_chg_pct") or 0.0)
@@ -378,9 +399,18 @@ def _compute_ten_factors(
 
     vol_s = 62.0
     if regime.regime_key == "stress_bear":
-        vol_s = 84.0 if not is_long else 58.0
-        if vix > 22.0 and not is_long:
-            vol_s += 6.0
+        if not is_long:
+            vol_s = 84.0 + (6.0 if vix > 22.0 else 0.0)
+        else:
+            # Selective RS leaders above both 20 & 50 SMA in Contango / VIX-crush / Positive GEX
+            # are evaluated fairly instead of facing a blind bear-market handicap (no dead-cat bounces).
+            is_rs_leader = (
+                price > sma20
+                and price > sma50
+                and rs_spy >= 3.0
+                and (vix_ratio < 0.98 or vix_chg <= -3.0 or gex_pos)
+            )
+            vol_s = 78.0 if is_rs_leader else 58.0
     elif regime.regime_key == "trend_up":
         vol_s = 82.0 if is_long else 50.0
     elif regime.regime_key == "ranging_chop":
@@ -403,7 +433,15 @@ def _compute_ten_factors(
         cross_s += (8.0 if vix_ratio > 1.0 else -4.0) + (6.0 if dxy_chg > 0 or oil_chg < -1.0 else 0.0)
 
     struct_s = 62.0
-    if is_long:
+    if setup_style == "RANGE_EDGE_FADE":
+        # Mean-reversion structure: reward genuine stretch away from SMA20 toward range edges
+        dist_sma20_pct = ((price - sma20) / sma20) * 100.0 if sma20 > 0 else 0.0
+        if is_long:
+            struct_s = 64.0 + (16.0 if dist_sma20_pct <= -1.5 else (8.0 if dist_sma20_pct <= -0.5 else 0.0))
+            struct_s += 8.0 if price >= sma50 else 0.0
+        else:
+            struct_s = 64.0 + (16.0 if dist_sma20_pct >= 1.5 else (8.0 if dist_sma20_pct >= 0.5 else 0.0))
+    elif is_long:
         struct_s += (10.0 if price >= sma20 else 0.0) + (8.0 if price >= sma50 else 0.0)
         if feat.get("dist_52w_high_pct") is not None and feat["dist_52w_high_pct"] > -8.0:
             struct_s += 8.0
@@ -415,15 +453,30 @@ def _compute_ten_factors(
     if setup_style == "RANGE_EDGE_FADE":
         reg_s = 84.0 if (adx < 22.0 and chop > 54.0) else 62.0
     else:
-        reg_s = 55.0 + (18.0 if adx > 25.0 else (8.0 if adx > 20.0 else 0.0))
+        # Walk-forward validated ADX sweet spot (20-38) with climax exhaustion penalty (>42)
+        if 20.0 <= adx <= 38.0:
+            adx_bonus = 18.0 if adx >= 25.0 else 10.0
+        elif adx > 42.0:
+            adx_bonus = -16.0
+        elif adx > 38.0:
+            adx_bonus = 4.0
+        else:
+            adx_bonus = 0.0
+        reg_s = 55.0 + adx_bonus
         reg_s += 12.0 if chop < 48.0 else (-20.0 if chop > 56.0 else 0.0)
         reg_s += 8.0 if er > 0.45 else 0.0
 
+    # Breadth-aware internals: never hand shorts a blind +14 bonus into strong RSP/HYG thrust
     int_s = 66.0
     if is_long:
         int_s += 16.0 if (rsp_chg > 0.25 and hyg_chg > 0.1) else (-14.0 if rsp_chg < -0.5 else 0.0)
     else:
-        int_s += (14.0 if regime.regime_key == "stress_bear" else 0.0) + (10.0 if hyg_chg < -0.2 else 0.0)
+        if rsp_chg > 0.50 and hyg_chg > 0.05:
+            int_s -= 14.0
+        elif rsp_chg < -0.25 or hyg_chg < -0.20:
+            int_s += (10.0 if rsp_chg < -0.25 else 0.0) + (10.0 if hyg_chg < -0.20 else 0.0)
+        elif regime.regime_key == "stress_bear" and rsp_chg <= 0.25:
+            int_s += 6.0
 
     sent_s = 68.0 if regime.regime_key == "stress_bear" else (78.0 if setup_style == "RANGE_EDGE_FADE" else 66.0)
     rs_s = 65.0 + max(-20.0, min(25.0, (rs_spy if is_long else -rs_spy) * 2.5))
@@ -465,15 +518,28 @@ def score_market_snapshot(
     actionable: List[Dict[str, Any]] = []
     vetoed: List[Dict[str, Any]] = []
     below_bar: List[str] = []
+    macro_context_24h: List[Dict[str, Any]] = []
 
     for ticker, feat in tickers.items():
         if ticker in excluded or feat.get("data_status") != "OK" or not feat.get("price"):
+            continue
+        if ticker.upper() in PERMANENT_24H_MACRO_ASSETS:
+            macro_context_24h.append(
+                {
+                    "ticker": ticker,
+                    "price": feat.get("price"),
+                    "chg_pct": feat.get("chg_pct"),
+                    "status": "MACRO_CONTEXT_ONLY_24H_ASSET",
+                }
+            )
             continue
 
         price = float(feat["price"])
         chg = float(feat.get("chg_pct") or 0.0)
         atr = float(feat.get("atr_14") or (price * 0.02))
         sma20 = float(feat.get("sma_20") or price)
+        sma50 = float(feat.get("sma_50") or price)
+        rs_spy = float(feat.get("rs_vs_spy_20d_pct") or 0.0)
         rvol = float(feat.get("rvol") or 1.0)
         vwap = float(feat.get("vwap") or price)
         last_15m = float(feat.get("last_15m_close") or price)
@@ -482,7 +548,9 @@ def score_market_snapshot(
             setup_style = "RANGE_EDGE_FADE"
             direction = "SHORT" if price > sma20 else "LONG"
         elif regime.regime_key == "stress_bear":
-            if chg <= -1.0 or price < sma20:
+            if price > sma20 and price > sma50 and rs_spy >= 3.0 and chg >= -0.5:
+                direction, setup_style = "LONG", "PULLBACK"
+            elif chg <= -1.0 or price < sma20:
                 direction, setup_style = "SHORT", "CONTINUATION"
             else:
                 direction, setup_style = "LONG", "PULLBACK"
@@ -517,6 +585,15 @@ def score_market_snapshot(
         ctx = dict(runtime_context or {})
         if direction == "SHORT" and candle_confirmed:
             ctx.setdefault("confirmed_15m_close_below_trigger_post_10am", True)
+        # Enforce live Auction Gap-Alignment Gate during pre-market & RTH (< 16:00 ET)
+        # when gap_pct reflects today's live auction; skip at post-close EOD (>= 16:00 ET)
+        # because tomorrow's opening gap is not yet known.
+        et_hr = int(ts.get("et_hour", 9)) if isinstance(ts, dict) else 9
+        if et_hr < 16 and feat.get("gap_pct") is not None and (
+            (feat.get("intraday_bar_count") or 0) > 0 or abs(float(feat.get("gap_pct") or 0.0)) >= 0.05
+        ):
+            ctx.setdefault("gap_pct", float(feat["gap_pct"]))
+            ctx.setdefault("enforce_gap_alignment", True)
 
         veto = evaluate_veto_gates(
             ticker, direction, setup_style, price, entry, t1, macro, regime, state, context=ctx
@@ -561,17 +638,20 @@ def score_market_snapshot(
 
     return {
         "rulebook_version": state["rulebook_version"],
+        "engine_revision": "3.0.2-wf-validated",
         "generated_at": ts,
         "data_source": snapshot.get("data_source", "UNKNOWN"),
         "regime": asdict(regime),
         "active_weights": weights,
         "macro": macro,
         "informational_macro_gauges": snapshot.get("informational_macro_gauges", {}),
+        "macro_context_24h_assets": macro_context_24h,
         "stand_aside_cash_call": len(actionable) == 0,
         "actionable_setups": actionable[:10],
         "vetoed_setups": vetoed[:10],
         "summary_counts": {
-            "scanned_tradeable": len(tickers),
+            "scanned_tradeable": len(tickers) - len(macro_context_24h),
+            "macro_context_24h_excluded": len(macro_context_24h),
             "actionable_passed": len(actionable),
             "hard_vetoed": len(vetoed),
             "below_threshold": len(below_bar),

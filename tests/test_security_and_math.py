@@ -250,9 +250,9 @@ def test_account_tags_and_intraday_alert_gate():
 # ---------------------------------------------------------------------------
 
 def test_post_mortem_and_walk_forward_guardrails(tmp_path: Path):
-    # Post-mortem grading
+    # Post-mortem grading (clean trigger cross from open 59.6 -> trigger 59.4 -> T1 57.0)
     s_win = {"direction": "SHORT", "entry_trigger": 59.4, "stop_loss": 60.6, "target_1": 57.0, "target_2": 55.8, "status": "ACTIVE", "veto_triggered": 0}
-    res_w = grade_setup(s_win, {"open": 59.2, "high": 59.8, "low": 56.9, "close": 57.1})
+    res_w = grade_setup(s_win, {"open": 59.6, "high": 59.8, "low": 56.9, "close": 57.1})
     assert res_w["status"] == "WIN_T1" and res_w["pnl_r"] == pytest.approx(1.95)
 
     s_veto = {"direction": "SHORT", "entry_trigger": 703.5, "stop_loss": 709.5, "target_1": 691.5, "target_2": 685.5, "status": "VETOED", "veto_triggered": 1}
@@ -514,6 +514,99 @@ def test_sniper_cockpit_v5_2_scoring_vetoes_and_cash_cap():
     assert cp["tradingview_sync"]["spy_call_wall"] == 720.0
     assert len(cp["top_sniper_focus"]) <= 2
     assert len(cp["permanent_24h_veto_macro_only"]) == 2
+
+
+def test_v302_wf_validated_upgrades_and_bug_fixes():
+    from src.data_pipeline import extract_ticker_features
+    from src.scorer_engine import _compute_ten_factors
+
+    state = load_state(SEED_STATE_PATH)
+
+    # 1. Pre-market off-by-one PDH/PDL/PDC fix (daily_df ends yesterday; must NOT shift to T-2)
+    idx_d = pd.date_range("2026-11-20", periods=25, freq="B")  # ends 2026-12-24
+    daily = pd.DataFrame({
+        "Open": np.linspace(100, 124, 25),
+        "High": np.linspace(102, 126, 25),
+        "Low": np.linspace(99, 123, 25),
+        "Close": np.linspace(101, 125, 25),
+        "Volume": np.full(25, 1_000_000.0),
+    }, index=idx_d)
+    # Yesterday's 15m bars (stale date 2026-12-24) must NOT be treated as 2026-12-28 RTH ORB
+    stale_15m = pd.DataFrame(
+        {"Open": [124.0, 124.5], "High": [125.0, 126.0], "Low": [123.5, 124.0], "Close": [124.5, 125.0], "Volume": [1e5, 1e5]},
+        index=pd.DatetimeIndex(["2026-12-24 09:30:00-05:00", "2026-12-24 09:45:00-05:00"]),
+    )
+    feat_pm = extract_ticker_features(
+        "TEST", daily, intraday_df=stale_15m, session_date="2026-12-28", is_premarket=True
+    )
+    assert feat_pm["pdh"] == pytest.approx(126.0)
+    assert feat_pm["pdl"] == pytest.approx(123.0)
+    assert feat_pm["prev_close"] == pytest.approx(125.0)
+    assert feat_pm["intraday_bar_count"] == 0
+
+    # 2. Transitional baseline regime uses tighter 80/100 score threshold
+    r_base = classify_regime({"vix": 18.0, "vix3m": 19.5, "spy_adx_14": 22.0, "spy_chop_14": 50.0, "spy_vrp_pts": 2.0, "spy_gex_sign": "POSITIVE"}, state)
+    assert r_base.regime_key == "baseline" and r_base.min_score_threshold == 80.0
+
+    # 3. ADX climax exhaustion penalty (>42 penalized vs 20-38 sweet spot) & breadth-aware internals
+    r_bear = classify_regime({"vix": 21.0, "vix3m": 22.5, "spy_adx_14": 28.0, "spy_chop_14": 44.0, "spy_vrp_pts": -2.0, "spy_gex_sign": "POSITIVE"}, state)
+    bull_breadth_macro = {
+        "vix": 21.0, "vix_chg_pct": -4.5, "vix3m": 22.5, "vix_ratio": 0.933, "vix9d_inverted": False,
+        "spy_adx_14": 28.0, "spy_chop_14": 44.0, "spy_vrp_pts": -2.0, "spy_gex_sign": "POSITIVE",
+        "rsp_chg_pct": 1.6, "hyg_chg_pct": 0.25, "dxy_chg_pct": -0.2, "oil_chg_pct": 0.0, "smh_chg_pct": 3.0,
+    }
+    acct_s = classify_account_structure("SHORT", "SINGLE_LEG_LONG_PUT", 100.0, 92.0, state)
+    f_fresh = _compute_ten_factors({"ticker": "X", "price": 100.0, "adx_14": 30.0, "chop_14": 42.0, "kaufman_er_10": 0.5, "rvol": 1.4, "rs_vs_spy_20d_pct": -5.0, "vwap": 101.0, "sma_20": 105.0, "sma_50": 110.0}, "SHORT", "CONTINUATION", bull_breadth_macro, r_bear, 2.0, acct_s)
+    f_climax = _compute_ten_factors({"ticker": "X", "price": 100.0, "adx_14": 52.0, "chop_14": 42.0, "kaufman_er_10": 0.5, "rvol": 1.4, "rs_vs_spy_20d_pct": -5.0, "vwap": 101.0, "sma_20": 105.0, "sma_50": 110.0}, "SHORT", "CONTINUATION", bull_breadth_macro, r_bear, 2.0, acct_s)
+    assert f_climax["regime_chop"] < f_fresh["regime_chop"] - 25.0
+    assert f_fresh["internals"] < 60.0  # Shorts penalized into +1.6% RSP / +0.25% HYG breadth thrust!
+
+    # 4. Selective RS Leader Long in stress_bear clears 75+ AND 24h assets excluded from triggers
+    snap_mixed = {
+        "generated_at": format_et_at(),
+        "data_source": "TEST",
+        "macro": bull_breadth_macro,
+        "tickers": {
+            "MU": {
+                "ticker": "MU", "data_status": "OK", "price": 860.0, "chg_pct": 2.1, "gap_pct": 0.85,
+                "atr_14": 25.0, "sma_20": 750.0, "sma_50": 700.0, "adx_14": 30.0, "chop_14": 40.0,
+                "kaufman_er_10": 0.55, "rvol": 1.6, "vwap": 850.0, "last_15m_close": 860.0,
+                "rs_vs_spy_20d_pct": 12.0, "dist_52w_high_pct": -4.0, "intraday_bar_count": 4,
+            },
+            "IBIT": {
+                "ticker": "IBIT", "data_status": "OK", "price": 26.0, "chg_pct": -2.0, "gap_pct": -1.5,
+                "atr_14": 1.5, "sma_20": 30.0, "sma_50": 34.0, "adx_14": 30.0, "chop_14": 40.0,
+                "rvol": 1.6, "vwap": 26.5, "rs_vs_spy_20d_pct": -10.0, "intraday_bar_count": 4,
+            },
+        },
+    }
+    scored = score_market_snapshot(snap_mixed, state)
+    assert scored["engine_revision"] == "3.0.2-wf-validated"
+    assert any(s["ticker"] == "MU" and s["direction"] == "LONG" for s in scored["actionable_setups"])
+    assert not any(s["ticker"] == "IBIT" for s in scored["actionable_setups"])
+    assert any(m["ticker"] == "IBIT" for m in scored["macro_context_24h_assets"])
+
+    # 5. Veto Gate 3B Auction Gap-Alignment + Realistic Grader Gap-Chase Guard
+    v_gap = evaluate_veto_gates(
+        "JPM", "SHORT", "CONTINUATION", 300.0, 299.4, 287.0, bull_breadth_macro, r_bear, state,
+        context={"gap_pct": 0.95, "enforce_gap_alignment": True},
+    )
+    assert v_gap.vetoed and "VETO_GATE_3B_AUCTION_GAP_MISMATCH" in v_gap.triggered_gates
+
+    s_gap = {"direction": "SHORT", "entry_trigger": 100.0, "stop_loss": 102.0, "target_1": 96.0, "target_2": 94.0, "status": "ACTIVE", "veto_triggered": 0}
+    # Open 97.5 already traveled 2.5 / 4.0 = 62.5% toward T1 -> EXPIRED_GAP_CHASE
+    g_chase = grade_setup(s_gap, {"open": 97.5, "high": 98.0, "low": 96.5, "close": 97.0})
+    assert g_chase["status"] == "EXPIRED_GAP_CHASE" and g_chase["pnl_r"] == 0.0
+    # Open 99.0 (25% to T1) fills realistically at 99.0, closes at 99.5 -> loss -0.25R - 0.05R = -0.30R (NOT fake profit!)
+    g_open = grade_setup(s_gap, {"open": 99.0, "high": 99.8, "low": 98.8, "close": 99.5})
+    assert g_open["pnl_r"] == pytest.approx(-0.30, abs=0.01)
+
+    # 6. Fixed RANGE_EDGE_FADE mean-reversion structure (oversold below SMA20 scores higher for LONG fade)
+    r_chop = classify_regime({"vix": 15.0, "vix3m": 17.0, "spy_adx_14": 16.0, "spy_chop_14": 60.0, "spy_vrp_pts": 2.0, "spy_gex_sign": "POSITIVE"}, state)
+    acct_l = classify_account_structure("LONG", "SINGLE_LEG_LONG_CALL", 97.0, 103.0, state)
+    f_fade = _compute_ten_factors({"ticker": "AAPL", "price": 97.0, "adx_14": 16.0, "chop_14": 60.0, "kaufman_er_10": 0.2, "rvol": 1.3, "rs_vs_spy_20d_pct": 1.0, "vwap": 98.0, "sma_20": 100.0, "sma_50": 95.0}, "LONG", "RANGE_EDGE_FADE", {"vix": 15.0, "vix3m": 17.0, "vix_ratio": 0.88, "spy_gex_sign": "POSITIVE", "rsp_chg_pct": 0.0, "hyg_chg_pct": 0.0, "dxy_chg_pct": 0.0, "oil_chg_pct": 0.0}, r_chop, 2.0, acct_l)
+    assert f_fade["structure"] >= 85.0
+
 
 
 

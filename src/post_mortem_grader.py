@@ -48,7 +48,20 @@ def _fetch_bar(ticker: str, session_date: str) -> Optional[Dict[str, float]]:
         return None
 
 
-def grade_setup(setup: Dict[str, Any], bar: Dict[str, float], slippage_r: float = 0.05) -> Dict[str, Any]:
+def grade_setup(
+    setup: Dict[str, Any],
+    bar: Dict[str, float],
+    slippage_r: float = 0.05,
+    max_gap_chase_t1_frac: float = 0.50,
+) -> Dict[str, Any]:
+    """
+    Grade a setup against actual session OHLC with realistic stop-entry fill physics:
+      - If price gaps past entry_trigger by >50% of the distance to T1, enforce Veto Gate #2
+        (EXPIRED_GAP_CHASE, 0.0R — never chase an exhausted gap).
+      - If price gaps slightly past entry_trigger (<=50% to T1), fill realistically at `open`
+        (never crediting an unreachable entry price outside the session's traded range).
+      - Conservative intra-bar ordering: if both stop and T1 lie within [low, high], stop wins.
+    """
     direction = setup["direction"].upper()
     entry = float(setup["entry_trigger"])
     stop = float(setup["stop_loss"])
@@ -56,28 +69,61 @@ def grade_setup(setup: Dict[str, Any], bar: Dict[str, float], slippage_r: float 
     t2 = float(setup["target_2"]) if setup.get("target_2") is not None else None
     risk = max(abs(entry - stop), 1e-6)
 
+    open_px = float(bar.get("open", entry))
     high, low, close = float(bar["high"]), float(bar["low"]), float(bar["close"])
     is_vetoed = bool(setup.get("veto_triggered")) or setup["status"] == "VETOED"
 
+    gap_chased = False
+    gap_prog_pct = 0.0
     if direction == "LONG":
-        triggered = high >= entry
-        hit_stop = low <= stop
-        hit_t1 = high >= t1
-        hit_t2 = (t2 is not None) and (high >= t2)
-        mfe_r = round((high - entry) / risk, 3)
-        mae_r = round((low - entry) / risk, 3)
-        close_r = round((close - entry) / risk, 3)
+        if open_px >= entry:
+            gap_prog = (open_px - entry) / max(t1 - entry, 1e-6)
+            gap_prog_pct = round(gap_prog * 100.0, 1)
+            gap_chased = gap_prog > max_gap_chase_t1_frac
+            triggered = True
+            fill = open_px
+        elif high >= entry:
+            triggered = True
+            fill = entry
+        else:
+            triggered = False
+            fill = entry
+
+        hit_stop = triggered and (low <= stop)
+        hit_t1 = triggered and (high >= t1)
+        hit_t2 = triggered and (t2 is not None) and (high >= t2)
+        mfe_r = round((high - fill) / risk, 3)
+        mae_r = round((low - fill) / risk, 3)
+        close_r = round((close - fill) / risk, 3)
+        stop_r = round((stop - fill) / risk, 3)
+        t1_r = (t1 - fill) / risk
+        t2_r = ((t2 - fill) / risk) if t2 is not None else t1_r
     else:
-        triggered = low <= entry
-        hit_stop = high >= stop
-        hit_t1 = low <= t1
-        hit_t2 = (t2 is not None) and (low <= t2)
-        mfe_r = round((entry - low) / risk, 3)
-        mae_r = round((entry - high) / risk, 3)
-        close_r = round((entry - close) / risk, 3)
+        if open_px <= entry:
+            gap_prog = (entry - open_px) / max(entry - t1, 1e-6)
+            gap_prog_pct = round(gap_prog * 100.0, 1)
+            gap_chased = gap_prog > max_gap_chase_t1_frac
+            triggered = True
+            fill = open_px
+        elif low <= entry:
+            triggered = True
+            fill = entry
+        else:
+            triggered = False
+            fill = entry
+
+        hit_stop = triggered and (high >= stop)
+        hit_t1 = triggered and (low <= t1)
+        hit_t2 = triggered and (t2 is not None) and (low <= t2)
+        mfe_r = round((fill - low) / risk, 3)
+        mae_r = round((fill - high) / risk, 3)
+        close_r = round((fill - close) / risk, 3)
+        stop_r = round((fill - stop) / risk, 3)
+        t1_r = (fill - t1) / risk
+        t2_r = ((fill - t2) / risk) if t2 is not None else t1_r
 
     if is_vetoed:
-        if triggered and hit_t1 and not hit_stop:
+        if triggered and not gap_chased and hit_t1 and not hit_stop:
             return {
                 "status": "VETO_MISSED",
                 "exit_price": t1,
@@ -108,8 +154,21 @@ def grade_setup(setup: Dict[str, Any], bar: Dict[str, float], slippage_r: float 
             "notes": f"Trigger {entry:.2f} not reached (H={high:.2f} / L={low:.2f}).",
         }
 
+    if gap_chased:
+        return {
+            "status": "EXPIRED_GAP_CHASE",
+            "exit_price": open_px,
+            "pnl_r": 0.0,
+            "slippage_r": 0.0,
+            "max_favorable_r": mfe_r,
+            "max_adverse_r": mae_r,
+            "notes": f"Skipped (Veto Gate 2): Open {open_px:.2f} already moved {gap_prog_pct:.1f}% toward T1.",
+        }
+
+    fill_note = f" [Open fill {fill:.2f}]" if abs(fill - entry) > 1e-4 else ""
+
     if hit_stop:
-        net = round(-1.0 - slippage_r, 3)
+        net = round(stop_r - slippage_r, 3)
         return {
             "status": "STOPPED_OUT",
             "exit_price": stop,
@@ -117,12 +176,10 @@ def grade_setup(setup: Dict[str, Any], bar: Dict[str, float], slippage_r: float 
             "slippage_r": slippage_r,
             "max_favorable_r": mfe_r,
             "max_adverse_r": mae_r,
-            "notes": f"Stopped out at {stop:.2f} (net {net:+.2f}R).",
+            "notes": f"Stopped out at {stop:.2f}{fill_note} (net {net:+.2f}R).",
         }
 
     if hit_t2 and t2 is not None:
-        t1_r = abs(t1 - entry) / risk
-        t2_r = abs(t2 - entry) / risk
         blended = round(0.5 * t1_r + 0.5 * t2_r - slippage_r, 3)
         return {
             "status": "WIN_T2",
@@ -131,11 +188,11 @@ def grade_setup(setup: Dict[str, Any], bar: Dict[str, float], slippage_r: float 
             "slippage_r": slippage_r,
             "max_favorable_r": mfe_r,
             "max_adverse_r": mae_r,
-            "notes": f"Hit T1 ({t1:.2f}) & T2 ({t2:.2f}); 50/50 scaled net {blended:+.2f}R.",
+            "notes": f"Hit T1 ({t1:.2f}) & T2 ({t2:.2f}){fill_note}; 50/50 scaled net {blended:+.2f}R.",
         }
 
     if hit_t1:
-        net = round(abs(t1 - entry) / risk - slippage_r, 3)
+        net = round(t1_r - slippage_r, 3)
         return {
             "status": "WIN_T1",
             "exit_price": t1,
@@ -143,7 +200,7 @@ def grade_setup(setup: Dict[str, Any], bar: Dict[str, float], slippage_r: float 
             "slippage_r": slippage_r,
             "max_favorable_r": mfe_r,
             "max_adverse_r": mae_r,
-            "notes": f"Reached T1 ({t1:.2f}); net {net:+.2f}R.",
+            "notes": f"Reached T1 ({t1:.2f}){fill_note}; net {net:+.2f}R.",
         }
 
     net_c = round(close_r - slippage_r, 3)
@@ -155,7 +212,7 @@ def grade_setup(setup: Dict[str, Any], bar: Dict[str, float], slippage_r: float 
         "slippage_r": slippage_r,
         "max_favorable_r": mfe_r,
         "max_adverse_r": mae_r,
-        "notes": f"Marked to close {close:.2f} (net {net_c:+.2f}R).",
+        "notes": f"Marked to close {close:.2f}{fill_note} (net {net_c:+.2f}R).",
     }
 
 

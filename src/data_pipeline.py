@@ -18,7 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -28,6 +28,7 @@ from scipy.stats import norm
 
 from src.drive_sync import (
     DEFAULT_LIVE_DIR,
+    ET_TZ,
     SEED_STATE_PATH,
     format_et_at,
     get_watchlists,
@@ -260,12 +261,24 @@ def estimate_option_gex(ticker: str, spot: float) -> Dict[str, Any]:
 # Feature Extraction & Batch Fetching
 # ---------------------------------------------------------------------------
 
+def _idx_ny_date(idx_val: Any) -> Optional[date]:
+    try:
+        ts = pd.Timestamp(idx_val)
+        if ts.tzinfo is not None:
+            ts = ts.tz_convert(ET_TZ)
+        return ts.date()
+    except Exception:
+        return None
+
+
 def extract_ticker_features(
     ticker: str,
     daily_df: Optional[pd.DataFrame],
     spy_df: Optional[pd.DataFrame] = None,
     intraday_df: Optional[pd.DataFrame] = None,
     include_options_gex: bool = False,
+    session_date: Optional[str] = None,
+    is_premarket: bool = False,
 ) -> Dict[str, Any]:
     if daily_df is None or daily_df.empty or len(daily_df) < 5:
         return {"ticker": ticker, "data_status": "UNAVAILABLE", "price": None}
@@ -279,9 +292,48 @@ def extract_ticker_features(
     low = df["Low"].astype(float)
     vol = df["Volume"].astype(float) if "Volume" in df.columns else pd.Series(0.0, index=df.index)
 
-    micro = compute_intraday_microstructure(intraday_df, df)
-    last_price = float(micro["last_15m_close"]) if micro["intraday_bar_count"] > 0 else float(close.iloc[-1])
-    prev_close = float(close.iloc[-2]) if len(close) >= 2 else last_price
+    # Determine whether today's daily session bar is already present in daily_df.
+    # Pre-market (before 09:30 ET), daily_df.iloc[-1] IS yesterday's completed session (T-1),
+    # NOT today; using iloc[-2] pre-market caused an off-by-one stale PDH/PDL/PDC bug.
+    target_dt = None
+    if session_date:
+        try:
+            target_dt = datetime.strptime(session_date, "%Y-%m-%d").date()
+        except Exception:
+            target_dt = None
+    last_daily_dt = _idx_ny_date(df.index[-1])
+    has_today_daily = bool(target_dt is not None and last_daily_dt == target_dt)
+    prior_idx = -2 if (has_today_daily or (target_dt is None and not is_premarket)) and len(df) >= 2 else -1
+
+    # Filter intraday_df strictly to today's NY date when session_date is provided
+    # so prior-day 15m bars are NEVER recycled as today's ORB / RTH open.
+    today_intraday = intraday_df
+    if today_intraday is not None and not today_intraday.empty and target_dt is not None:
+        ny_dates = [_idx_ny_date(ts) for ts in today_intraday.index]
+        mask = [d == target_dt for d in ny_dates]
+        today_intraday = today_intraday.loc[mask] if any(mask) else today_intraday.iloc[0:0]
+
+    premarket_price: Optional[float] = None
+    if is_premarket:
+        if today_intraday is not None and not today_intraday.empty and "Close" in today_intraday.columns:
+            pm_closes = today_intraday["Close"].astype(float).dropna()
+            if not pm_closes.empty:
+                premarket_price = float(pm_closes.iloc[-1])
+        # Do not treat pre-market bars as a formed RTH Opening Range
+        micro = compute_intraday_microstructure(None, df)
+        if premarket_price is not None:
+            last_price = premarket_price
+            micro["last_15m_close"] = round(premarket_price, 2)
+        else:
+            last_price = float(close.iloc[-1])
+    else:
+        micro = compute_intraday_microstructure(today_intraday, df)
+        last_price = float(micro["last_15m_close"]) if micro["intraday_bar_count"] > 0 else float(close.iloc[-1])
+
+    pdc = round(float(close.iloc[prior_idx]), 2)
+    pdh = round(float(high.iloc[prior_idx]), 2)
+    pdl = round(float(low.iloc[prior_idx]), 2)
+    prev_close = pdc
     chg_pct = ((last_price / prev_close) - 1.0) * 100.0 if prev_close > 0 else 0.0
 
     adx_s = compute_adx(df, 14)
@@ -303,32 +355,37 @@ def extract_ticker_features(
     w52 = df.iloc[-252:] if len(df) >= 252 else df
     high_52w = round(float(w52["High"].max()), 2)
     low_52w = round(float(w52["Low"].min()), 2)
-    pdh = round(float(high.iloc[-2]), 2) if len(high) >= 2 else round(float(high.iloc[-1]), 2)
-    pdl = round(float(low.iloc[-2]), 2) if len(low) >= 2 else round(float(low.iloc[-1]), 2)
-    pdc = round(float(close.iloc[-2]), 2) if len(close) >= 2 else round(float(close.iloc[-1]), 2)
+    ref_20_idx = prior_idx - 20
     runup_20d_pct = (
-        round(((pdc - float(close.iloc[-22])) / float(close.iloc[-22])) * 100.0, 2)
-        if len(close) >= 22 and float(close.iloc[-22]) > 0
+        round(((pdc - float(close.iloc[ref_20_idx])) / float(close.iloc[ref_20_idx])) * 100.0, 2)
+        if len(close) >= abs(ref_20_idx) and float(close.iloc[ref_20_idx]) > 0
         else None
     )
     dd_52w_high_pct = round(((pdc - high_52w) / high_52w) * 100.0, 2) if high_52w > 0 else None
-    rth_open = (
-        round(float(intraday_df["Open"].iloc[0]), 2)
-        if (intraday_df is not None and not intraday_df.empty and "Open" in intraday_df.columns)
-        else round(float(df["Open"].iloc[-1]), 2) if "Open" in df.columns else round(last_price, 2)
-    )
-    gap_pct = round(((rth_open - pdc) / pdc) * 100.0, 2) if pdc > 0 else 0.0
-    day_high = (
-        round(float(intraday_df["High"].max()), 2)
-        if (intraday_df is not None and not intraday_df.empty and "High" in intraday_df.columns)
-        else round(float(high.iloc[-1]), 2)
-    )
-    day_low = (
-        round(float(intraday_df["Low"].min()), 2)
-        if (intraday_df is not None and not intraday_df.empty and "Low" in intraday_df.columns)
-        else round(float(low.iloc[-1]), 2)
-    )
-    day_range = round(max(day_high - day_low, 0.0), 3)
+    if is_premarket:
+        rth_open = round(last_price, 2)
+        gap_pct = round(((last_price - pdc) / pdc) * 100.0, 2) if pdc > 0 else 0.0
+        day_high = round(last_price, 2)
+        day_low = round(last_price, 2)
+        day_range = 0.0
+    else:
+        rth_open = (
+            round(float(today_intraday["Open"].iloc[0]), 2)
+            if (today_intraday is not None and not today_intraday.empty and "Open" in today_intraday.columns)
+            else round(float(df["Open"].iloc[-1]), 2) if "Open" in df.columns else round(last_price, 2)
+        )
+        gap_pct = round(((rth_open - pdc) / pdc) * 100.0, 2) if pdc > 0 else 0.0
+        day_high = (
+            round(float(today_intraday["High"].max()), 2)
+            if (today_intraday is not None and not today_intraday.empty and "High" in today_intraday.columns)
+            else round(float(high.iloc[-1]), 2)
+        )
+        day_low = (
+            round(float(today_intraday["Low"].min()), 2)
+            if (today_intraday is not None and not today_intraday.empty and "Low" in today_intraday.columns)
+            else round(float(low.iloc[-1]), 2)
+        )
+        day_range = round(max(day_high - day_low, 0.0), 3)
 
     rs_spy = None
     if spy_df is not None and not spy_df.empty and len(close) >= 21 and len(spy_df) >= 21:
@@ -388,7 +445,12 @@ def extract_ticker_features(
     }
 
 
-def _batch_download(symbols: List[str], period: str, interval: str) -> Dict[str, pd.DataFrame]:
+def _batch_download(
+    symbols: List[str],
+    period: str,
+    interval: str,
+    prepost: bool = False,
+) -> Dict[str, pd.DataFrame]:
     out: Dict[str, pd.DataFrame] = {}
     if yf is None or not symbols:
         return out
@@ -398,6 +460,7 @@ def _batch_download(symbols: List[str], period: str, interval: str) -> Dict[str,
             tickers=uniq,
             period=period,
             interval=interval,
+            prepost=prepost,
             group_by="ticker",
             auto_adjust=False,
             progress=False,
@@ -419,8 +482,8 @@ def _batch_download(symbols: List[str], period: str, interval: str) -> Dict[str,
                 sub = raw[sym].dropna(how="all")
                 if not sub.empty:
                     if interval == "15m":
-                        latest_day = sub.index[-1].date()
-                        sub = sub[sub.index.date == latest_day]
+                        latest_day = _idx_ny_date(sub.index[-1])
+                        sub = sub[[_idx_ny_date(i) == latest_day for i in sub.index]]
                     out[sym] = sub
         except Exception:
             continue
@@ -435,6 +498,8 @@ def fetch_market_snapshot(
     """Pull live daily + 15m intraday features across Core, Secondary, Macro, and Informational gauges."""
     ts = format_et_at()
     wl = get_watchlists(state)
+    et_mins = int(ts["et_hour"]) * 60 + int(ts["et_minute"])
+    is_premarket = (ts["weekday"] < 5) and (et_mins < 9 * 60 + 30)
 
     all_daily_syms = list(
         dict.fromkeys(
@@ -445,7 +510,12 @@ def fetch_market_snapshot(
     )
     daily_map = _batch_download(all_daily_syms, period="1y", interval="1d")
     intraday_map = (
-        _batch_download(wl["active_tradeable"] + ["^VIX"], period="2d", interval="15m")
+        _batch_download(
+            wl["active_tradeable"] + ["^VIX"],
+            period="2d",
+            interval="15m",
+            prepost=is_premarket,
+        )
         if include_intraday
         else {}
     )
@@ -461,6 +531,8 @@ def fetch_market_snapshot(
             spy_df=spy_df,
             intraday_df=intraday_map.get(t),
             include_options_gex=(t in gex_targets),
+            session_date=ts["session_date"],
+            is_premarket=is_premarket,
         )
 
     def _gauge(sym: str) -> Tuple[Optional[float], Optional[float]]:
