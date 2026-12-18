@@ -418,4 +418,103 @@ def test_cloud_backup_email_dedup_and_cover_note(tmp_path: Path, monkeypatch):
     assert res["sent"] is False and res["status"] == "SKIPPED_SMTP_SECRETS_NOT_CONFIGURED"
 
 
+def test_sniper_cockpit_v5_2_scoring_vetoes_and_cash_cap():
+    from src.sniper_cockpit import (
+        build_cockpit_v5_2_payload,
+        classify_positioning,
+        compute_cash_cap_sizing,
+        compute_sniper_score,
+        evaluate_sniper_vetoes,
+    )
+
+    # 1. Exact 4-bucket 0-100 S-TIER score
+    sc = compute_sniper_score(
+        direction="LONG", gap_pct=0.85, outside_pd=True, orb_atr_ratio=0.40,
+        day_atr_pct=45.0, daily_atr=5.0, pdc=150.0, sma20=145.0,
+        spy_aligned=True, qqq_aligned=True, rvol=1.60, et_minutes=615,
+    )
+    assert sc["total_score"] == 100 and sc["grade"] == "S-TIER" and sc["passes_min_65"] is True
+
+    # Over-gapped exhaustion penalty (>1.50% gap)
+    sc_ext = compute_sniper_score(
+        direction="LONG", gap_pct=2.20, outside_pd=True, orb_atr_ratio=0.60,
+        day_atr_pct=75.0, daily_atr=5.0, pdc=150.0, sma20=155.0,
+        spy_aligned=False, qqq_aligned=False, rvol=0.80, et_minutes=690,
+    )
+    assert sc_ext["total_score"] < 65 and sc_ext["grade"] == "SKIP"
+
+    # 2. Permanent 24h asset veto (GLD & IBIT)
+    v_gld = evaluate_sniper_vetoes(
+        "GLD", "Tier 1", "LONG", 0.50, True, "trend_up", 0.40, 40.0, 1.5, True, True, 300.0, 290.0, False
+    )
+    assert v_gld["vetoed"] and any("VETO_24H_ASSET" in r for r in v_gld["reasons"])
+    v_ibit = evaluate_sniper_vetoes(
+        "IBIT", "Tier 1", "SHORT", -0.80, True, "stress_bear", 0.40, 40.0, 1.5, True, True, 25.0, 28.0, False
+    )
+    assert v_ibit["vetoed"] and any("VETO_24H_ASSET" in r for r in v_ibit["reasons"])
+
+    # 3. Asymmetric Short Gate (PDC >= 20-SMA blocks short) & Balanced Chop Gate
+    v_short = evaluate_sniper_vetoes(
+        "NVDA", "Tier 2", "SHORT", -0.50, True, "stress_bear", 0.40, 40.0, 1.5, True, True, 130.0, 125.0, False
+    )
+    assert v_short["vetoed"] and any("GATE_6_ASYMMETRIC_SHORT_VETO" in r for r in v_short["reasons"])
+
+    v_bal = evaluate_sniper_vetoes(
+        "AMD", "Tier 1", "LONG", 0.05, False, "trend_up", 0.40, 40.0, 1.5, True, True, 200.0, 195.0, False
+    )
+    assert v_bal["vetoed"] and any("GATE_1_BALANCED_CHOP_VETO" in r for r in v_bal["reasons"])
+
+    # 4. Cash-Cap 95% share sizing + Counter-Regime 0.5R downgrade + Prop Micro routing
+    sz_cap = compute_cash_cap_sizing(
+        "MSFT", "LONG", entry_price=425.0, stop_price=423.0, daily_atr=10.0,
+        regime_key="trend_up", gex_sign="POSITIVE", account_equity=5100.36,
+    )
+    # Raw 1R = floor(102.01 / 2) = 51 sh, Max 95% Cash = floor(4845.34 / 425) = 11 sh
+    assert sz_cap["route_code"] == "CASH_CAP_SHARES"
+    assert sz_cap["cash_capped"] is True and sz_cap["actual_shares"] == 11
+    assert sz_cap["effective_r_risked"] == pytest.approx(0.22, abs=0.02)
+
+    sz_cnt = compute_cash_cap_sizing(
+        "AMD", "LONG", entry_price=100.0, stop_price=98.0, daily_atr=4.0,
+        regime_key="stress_bear", gex_sign="NEGATIVE", account_equity=5100.36,
+    )
+    assert sz_cnt["risk_tier"] == "0.5R" and sz_cnt["counter_regime_downgrade"] is True
+    assert sz_cnt["target_risk_usd"] == pytest.approx(51.00, abs=0.02)
+
+    sz_fut = compute_cash_cap_sizing(
+        "SPY", "SHORT", entry_price=690.0, stop_price=694.0, daily_atr=10.0,
+        regime_key="stress_bear", gex_sign="NEGATIVE", account_equity=5100.36,
+    )
+    assert sz_fut["route_code"] == "PROP_MICRO_FUT" and sz_fut["actual_shares"] == 1
+
+    # 5. Pre-earnings positioning flags
+    assert classify_positioning(12.4, -2.0)["tag"] == "CROWDED"
+    assert classify_positioning(2.0, -18.5)["tag"] == "DISCOUNTED"
+    assert classify_positioning(3.0, -5.0)["tag"] == "NEUTRAL"
+
+    # 6. Full Cockpit v5.2 payload builder (max 2 focus cards + TradingView Sync box)
+    snap = {
+        "tickers": {
+            "SPY": {"data_status": "OK", "price": 690.0, "prev_close": 695.0, "chg_pct": -0.72, "gap_pct": -0.72, "rth_open": 690.0, "vwap": 693.0, "pdh": 700.0, "pdl": 691.0, "atr_14": 10.0, "sma_20": 710.0, "rvol": 1.5, "options_gex": {"call_wall": 720.0, "put_wall": 670.0}},
+            "QQQ": {"data_status": "OK", "price": 625.0, "prev_close": 630.0, "chg_pct": -0.79, "gap_pct": -0.79, "rth_open": 625.0, "vwap": 628.0, "pdh": 635.0, "pdl": 626.0, "atr_14": 12.0, "sma_20": 645.0, "rvol": 1.5, "options_gex": {"call_wall": 660.0, "put_wall": 600.0}},
+            "AMD": {"data_status": "OK", "price": 150.0, "prev_close": 151.5, "chg_pct": -0.99, "gap_pct": -0.99, "rth_open": 150.0, "vwap": 151.0, "pdh": 154.0, "pdl": 150.5, "atr_14": 5.0, "sma_20": 160.0, "rvol": 1.6, "runup_20d_pct": -4.0, "dd_52w_high_pct": -22.0},
+            "GLD": {"data_status": "OK", "price": 335.0, "chg_pct": -0.5},
+            "IBIT": {"data_status": "OK", "price": 25.0, "chg_pct": -1.5},
+        }
+    }
+    cp = build_cockpit_v5_2_payload(
+        snapshot=snap,
+        regime={"regime_key": "stress_bear"},
+        macro={"spy_gex_sign": "NEGATIVE", "event_blackout_active": False},
+        generated_at={"session_date": "2026-12-18", "et_hour": 9, "et_minute": 10},
+        ledger={"current_equity_usd": 5100.36},
+    )
+    assert cp["tradingview_sync"]["regime_state"] == "State 2 Stress (Bear)"
+    assert cp["tradingview_sync"]["dealer_gex"] == "Negative GEX"
+    assert cp["tradingview_sync"]["spy_call_wall"] == 720.0
+    assert len(cp["top_sniper_focus"]) <= 2
+    assert len(cp["permanent_24h_veto_macro_only"]) == 2
+
+
+
 

@@ -753,13 +753,26 @@ def main() -> int:
 
     if args.mode in {"eod", "both"}:
         from src.post_mortem_grader import compute_simulated_portfolio_ledger
+        from src.sniper_cockpit import build_cockpit_v5_2_payload
 
         scored["simulated_portfolio_ledger"] = compute_simulated_portfolio_ledger(
             db_path=db_path, starting_capital=5000.0, risk_pct_per_trade=0.02
         )
+        scored["cockpit_v5_2"] = build_cockpit_v5_2_payload(
+            snapshot=snapshot,
+            regime=scored["regime"],
+            macro=scored["macro"],
+            generated_at=scored["generated_at"],
+            ledger=scored["simulated_portfolio_ledger"],
+            feedback=fb_data,
+        )
         daily_out = args.live_dir / "daily_payload.json"
         daily_out.write_text(json.dumps(scored, indent=2), encoding="utf-8")
-        print(f"Wrote {daily_out} | Regime: {scored['regime']['display_name']} | Counts: {scored['summary_counts']}")
+        print(
+            f"Wrote {daily_out} | Regime: {scored['regime']['display_name']} | "
+            f"Counts: {scored['summary_counts']} | "
+            f"Sniper Focus: {[x['ticker'] for x in scored['cockpit_v5_2']['top_sniper_focus']]}"
+        )
 
     if args.mode in {"intraday", "both"}:
         alert = build_intraday_alert(scored, active_journal_setups=active_journal, snapshot_tickers=snapshot["tickers"])

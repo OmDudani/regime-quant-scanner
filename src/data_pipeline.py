@@ -305,6 +305,30 @@ def extract_ticker_features(
     low_52w = round(float(w52["Low"].min()), 2)
     pdh = round(float(high.iloc[-2]), 2) if len(high) >= 2 else round(float(high.iloc[-1]), 2)
     pdl = round(float(low.iloc[-2]), 2) if len(low) >= 2 else round(float(low.iloc[-1]), 2)
+    pdc = round(float(close.iloc[-2]), 2) if len(close) >= 2 else round(float(close.iloc[-1]), 2)
+    runup_20d_pct = (
+        round(((pdc - float(close.iloc[-22])) / float(close.iloc[-22])) * 100.0, 2)
+        if len(close) >= 22 and float(close.iloc[-22]) > 0
+        else None
+    )
+    dd_52w_high_pct = round(((pdc - high_52w) / high_52w) * 100.0, 2) if high_52w > 0 else None
+    rth_open = (
+        round(float(intraday_df["Open"].iloc[0]), 2)
+        if (intraday_df is not None and not intraday_df.empty and "Open" in intraday_df.columns)
+        else round(float(df["Open"].iloc[-1]), 2) if "Open" in df.columns else round(last_price, 2)
+    )
+    gap_pct = round(((rth_open - pdc) / pdc) * 100.0, 2) if pdc > 0 else 0.0
+    day_high = (
+        round(float(intraday_df["High"].max()), 2)
+        if (intraday_df is not None and not intraday_df.empty and "High" in intraday_df.columns)
+        else round(float(high.iloc[-1]), 2)
+    )
+    day_low = (
+        round(float(intraday_df["Low"].min()), 2)
+        if (intraday_df is not None and not intraday_df.empty and "Low" in intraday_df.columns)
+        else round(float(low.iloc[-1]), 2)
+    )
+    day_range = round(max(day_high - day_low, 0.0), 3)
 
     rs_spy = None
     if spy_df is not None and not spy_df.empty and len(close) >= 21 and len(spy_df) >= 21:
@@ -349,6 +373,11 @@ def extract_ticker_features(
         "low_52w": low_52w,
         "dist_52w_high_pct": round(((last_price / high_52w) - 1.0) * 100.0, 2) if high_52w > 0 else None,
         "dist_52w_low_pct": round(((last_price / low_52w) - 1.0) * 100.0, 2) if low_52w > 0 else None,
+        "runup_20d_pct": runup_20d_pct,
+        "dd_52w_high_pct": dd_52w_high_pct,
+        "rth_open": rth_open,
+        "gap_pct": gap_pct,
+        "day_range": day_range,
         "pdh": pdh,
         "pdl": pdl,
         "sma_20": round(float(close.iloc[-20:].mean()), 2) if len(close) >= 20 else None,
