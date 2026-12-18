@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.data_pipeline import fetch_market_snapshot
+from src.sector_rotation import TICKER_TO_SECTOR, build_sector_rotation_payload
 from src.drive_sync import (
     DEFAULT_LIVE_DIR,
     ET_TZ,
@@ -307,6 +308,13 @@ def evaluate_veto_gates(
                     f"Veto Gate 3B: Opening gap ({gp:+.2f}%) does not confirm {d_upper} auction imbalance (requires {'+' if d_upper == 'LONG' else '-'}{min_gap:.2f}%)."
                 )
 
+    # Blind-Spot Rule #6 (Two-Sided Sector Exhaustion Stall & Short-Squeeze Guard)
+    if bool(ctx.get("sector_rule_6_triggered", False)) and setup_style.upper() != "RANGE_EDGE_FADE":
+        r6_code = str(ctx.get("sector_rule_6_code") or "VETO_RULE_6_SECTOR_EXHAUSTION")
+        r6_reason = str(ctx.get("sector_rule_6_reason") or "Blind-Spot Rule 6: Sector exhaustion or capitulation squeeze trap.")
+        triggered.append(r6_code)
+        reasons.append(r6_reason)
+
     # Veto Gate 4: Ranging/Chop & High-VRP Breakout Gate
     chop_gate = bool(
         adx is not None
@@ -376,6 +384,7 @@ def _compute_ten_factors(
     regime: RegimeAssessment,
     rr_ratio: float,
     acct: AccountTagResult,
+    sector_flow_score: Optional[float] = None,
 ) -> Dict[str, float]:
     is_long = direction == "LONG"
     price = float(feat["price"])
@@ -479,7 +488,13 @@ def _compute_ten_factors(
             int_s += 6.0
 
     sent_s = 68.0 if regime.regime_key == "stress_bear" else (78.0 if setup_style == "RANGE_EDGE_FADE" else 66.0)
-    rs_s = 65.0 + max(-20.0, min(25.0, (rs_spy if is_long else -rs_spy) * 2.5))
+    stock_rs_s = 65.0 + max(-20.0, min(25.0, (rs_spy if is_long else -rs_spy) * 2.5))
+    if sector_flow_score is not None and setup_style != "RANGE_EDGE_FADE":
+        # Blend 55% stock-level relative strength with 45% live two-sided sector flow score (scaled around 70 baseline)
+        sec_norm = min(96.0, max(35.0, float(sector_flow_score) + 12.0))
+        rs_s = 0.55 * stock_rs_s + 0.45 * sec_norm
+    else:
+        rs_s = stock_rs_s
     flow_s = 60.0 + (20.0 if rvol >= 1.5 else (12.0 if rvol >= 1.2 else (-10.0 if rvol < 0.85 else 0.0)))
     flow_s += 10.0 if ((is_long and price >= vwap) or ((not is_long) and price <= vwap)) else 0.0
 
@@ -514,6 +529,8 @@ def score_market_snapshot(
     weights = state["weights"][regime.regime_key]
     ts = snapshot.get("generated_at") or format_et_at(now_et)
     post_10am = is_post_10am_et(now_et)
+    sector_payload = build_sector_rotation_payload(snapshot, asdict(regime))
+    sector_map = {row["sector_etf"]: row for row in sector_payload.get("ranked_sectors", [])}
 
     actionable: List[Dict[str, Any]] = []
     vetoed: List[Dict[str, Any]] = []
@@ -579,12 +596,31 @@ def score_market_snapshot(
 
         rr = round(abs(t1 - entry) / max(abs(entry - stop), 1e-6), 2)
         acct = classify_account_structure(direction, struct, entry, t1, state)
-        f_scores = _compute_ten_factors(feat, direction, setup_style, macro, regime, rr, acct)
+
+        parent_sec_etf = TICKER_TO_SECTOR.get(ticker.upper())
+        sec_row = sector_map.get(parent_sec_etf) if parent_sec_etf else None
+        sec_flow_sc: Optional[float] = None
+        sec_r6: Optional[Dict[str, Any]] = None
+        if sec_row:
+            if direction == "LONG":
+                sec_flow_sc = float(sec_row["inflow_score_long"])
+                sec_r6 = sec_row["long_detail"]["rule_6"]
+            else:
+                sec_flow_sc = float(sec_row["outflow_score_short"])
+                sec_r6 = sec_row["short_detail"]["rule_6"]
+
+        f_scores = _compute_ten_factors(
+            feat, direction, setup_style, macro, regime, rr, acct, sector_flow_score=sec_flow_sc
+        )
         total = round(sum(f_scores[k] * float(weights[k]) for k in FACTOR_KEYS), 2)
 
         ctx = dict(runtime_context or {})
         if direction == "SHORT" and candle_confirmed:
             ctx.setdefault("confirmed_15m_close_below_trigger_post_10am", True)
+        if sec_r6 and sec_r6.get("triggered"):
+            ctx.setdefault("sector_rule_6_triggered", True)
+            ctx.setdefault("sector_rule_6_code", sec_r6.get("code"))
+            ctx.setdefault("sector_rule_6_reason", sec_r6.get("reason"))
         # Enforce live Auction Gap-Alignment Gate during pre-market & RTH (< 16:00 ET)
         # when gap_pct reflects today's live auction; skip at post-close EOD (>= 16:00 ET)
         # because tomorrow's opening gap is not yet known.
@@ -601,6 +637,8 @@ def score_market_snapshot(
 
         rec = {
             "ticker": ticker,
+            "sector_cluster": parent_sec_etf,
+            "sector_flow_score": sec_flow_sc,
             "direction": direction,
             "setup_style": setup_style,
             "price": price,
@@ -638,12 +676,13 @@ def score_market_snapshot(
 
     return {
         "rulebook_version": state["rulebook_version"],
-        "engine_revision": "3.0.2-wf-validated",
+        "engine_revision": "3.4.0-two-sided-sector-engine",
         "generated_at": ts,
         "data_source": snapshot.get("data_source", "UNKNOWN"),
         "regime": asdict(regime),
         "active_weights": weights,
         "macro": macro,
+        "sector_rotation": sector_payload,
         "informational_macro_gauges": snapshot.get("informational_macro_gauges", {}),
         "macro_context_24h_assets": macro_context_24h,
         "stand_aside_cash_call": len(actionable) == 0,
@@ -805,7 +844,7 @@ def main() -> int:
     fb_data = None
     if fb_path.exists():
         try:
-            fb_data = json.loads(fb_path.read_text(encoding="utf-8"))
+            fb_data = json.loads(fb_path.read_text(encoding="utf-8-sig"))
         except Exception:
             fb_data = None
     runtime_ctx = parse_model_feedback_context(fb_data)
@@ -845,6 +884,7 @@ def main() -> int:
             generated_at=scored["generated_at"],
             ledger=scored["simulated_portfolio_ledger"],
             feedback=fb_data,
+            sector_rotation=scored.get("sector_rotation"),
         )
         daily_out = args.live_dir / "daily_payload.json"
         daily_out.write_text(json.dumps(scored, indent=2), encoding="utf-8")

@@ -61,6 +61,11 @@ MACRO_SYMBOLS: Dict[str, str] = {
     "QQQ": "QQQ",
 }
 
+SECTOR_CLUSTER_ETFS: List[str] = [
+    "SMH", "IGV", "XLC", "XLF", "XLE", "XLI", "XLY", "XLV", "IWM",
+    "XLP", "XLU", "XLB", "XLK",
+]
+
 
 # ---------------------------------------------------------------------------
 # Deterministic Quantitative Indicators
@@ -388,7 +393,41 @@ def extract_ticker_features(
         day_range = round(max(day_high - day_low, 0.0), 3)
 
     rs_spy = None
-    if spy_df is not None and not spy_df.empty and len(close) >= 21 and len(spy_df) >= 21:
+    beta_spy_20d: Optional[float] = None
+    resid_z_1d: Optional[float] = None
+    resid_z_5d: Optional[float] = None
+    ret_5d_pct: Optional[float] = (
+        round(((last_price / float(close.iloc[-6])) - 1.0) * 100.0, 2)
+        if len(close) >= 6 and float(close.iloc[-6]) > 0
+        else None
+    )
+    dollar_vol_m: Optional[float] = None
+    dv_ema10_m: Optional[float] = None
+    if len(vol) >= 11:
+        dv_series = (close * vol) / 1e6
+        dollar_vol_m = round(float(dv_series.iloc[-1]), 2)
+        dv_ema10_m = round(float(dv_series.iloc[-11:-1].ewm(span=10, adjust=False).mean().iloc[-1]), 2)
+
+    if spy_df is not None and not spy_df.empty and len(close) >= 25 and len(spy_df) >= 25:
+        t_ret = (last_price / float(close.iloc[-21])) - 1.0
+        s_c = spy_df["Close"].astype(float)
+        s_ret = (float(s_c.iloc[-1]) / float(s_c.iloc[-21])) - 1.0
+        rs_spy = round((t_ret - s_ret) * 100.0, 2)
+
+        # SPY-orthogonalized residual Z-scores (strips market beta contamination)
+        aligned = pd.DataFrame({"tk": close.pct_change(), "spy": s_c.pct_change()}).dropna()
+        if len(aligned) >= 22:
+            tail20 = aligned.iloc[-21:]
+            spy_var = float(tail20["spy"].var())
+            beta = float(tail20["tk"].cov(tail20["spy"]) / spy_var) if spy_var > 1e-10 else 1.0
+            beta_spy_20d = round(beta, 3)
+            resid = aligned["tk"] - beta * aligned["spy"]
+            sig_e = float(resid.iloc[-21:-1].std(ddof=1))
+            if sig_e > 1e-8:
+                resid_z_1d = round(float(resid.iloc[-1] / sig_e), 3)
+                resid_5d = float(resid.iloc[-5:].sum())
+                resid_z_5d = round(resid_5d / (sig_e * math.sqrt(5.0)), 3)
+    elif spy_df is not None and not spy_df.empty and len(close) >= 21 and len(spy_df) >= 21:
         t_ret = (last_price / float(close.iloc[-21])) - 1.0
         s_c = spy_df["Close"].astype(float)
         s_ret = (float(s_c.iloc[-1]) / float(s_c.iloc[-21])) - 1.0
@@ -441,6 +480,12 @@ def extract_ticker_features(
         "sma_50": round(float(close.iloc[-50:].mean()), 2) if len(close) >= 50 else None,
         "sma_200": round(float(close.iloc[-200:].mean()), 2) if len(close) >= 200 else None,
         "rs_vs_spy_20d_pct": rs_spy,
+        "ret_5d_pct": ret_5d_pct,
+        "beta_spy_20d": beta_spy_20d,
+        "resid_z_1d": resid_z_1d,
+        "resid_z_5d": resid_z_5d,
+        "dollar_vol_m": dollar_vol_m,
+        "dv_ema10_m": dv_ema10_m,
         "options_gex": gex,
     }
 
@@ -505,13 +550,15 @@ def fetch_market_snapshot(
         dict.fromkeys(
             wl["active_tradeable"]
             + list(MACRO_SYMBOLS.values())
+            + SECTOR_CLUSTER_ETFS
             + wl["informational_macro_only"]
         )
     )
     daily_map = _batch_download(all_daily_syms, period="1y", interval="1d")
+    intraday_syms = list(dict.fromkeys(wl["active_tradeable"] + SECTOR_CLUSTER_ETFS + ["^VIX"]))
     intraday_map = (
         _batch_download(
-            wl["active_tradeable"] + ["^VIX"],
+            intraday_syms,
             period="2d",
             interval="15m",
             prepost=is_premarket,
@@ -534,6 +581,42 @@ def fetch_market_snapshot(
             session_date=ts["session_date"],
             is_premarket=is_premarket,
         )
+
+    sector_etfs_data: Dict[str, Any] = {}
+    resid_21_map: Dict[str, pd.Series] = {}
+    spy_rets = spy_df["Close"].astype(float).pct_change() if (spy_df is not None and not spy_df.empty) else None
+    for s_etf in SECTOR_CLUSTER_ETFS:
+        sector_etfs_data[s_etf] = (
+            dict(tickers_data[s_etf])
+            if s_etf in tickers_data
+            else extract_ticker_features(
+                ticker=s_etf,
+                daily_df=daily_map.get(s_etf),
+                spy_df=spy_df,
+                intraday_df=intraday_map.get(s_etf),
+                include_options_gex=False,
+                session_date=ts["session_date"],
+                is_premarket=is_premarket,
+            )
+        )
+        s_df = daily_map.get(s_etf)
+        if s_df is not None and not s_df.empty and spy_rets is not None and len(s_df) >= 25:
+            al = pd.DataFrame({"s": s_df["Close"].astype(float).pct_change(), "m": spy_rets}).dropna().iloc[-21:]
+            if len(al) >= 15 and float(al["m"].var()) > 1e-10:
+                b = float(al["s"].cov(al["m"]) / al["m"].var())
+                resid_21_map[s_etf] = al["s"] - b * al["m"]
+
+    # Attach 21D SPY-stripped residual correlation matrix across sector ETFs
+    for s_etf, s_feat in sector_etfs_data.items():
+        corrs: Dict[str, float] = {}
+        if s_etf in resid_21_map:
+            for other_etf, other_ser in resid_21_map.items():
+                joined = pd.concat([resid_21_map[s_etf], other_ser], axis=1).dropna()
+                if len(joined) >= 12:
+                    c_val = float(joined.iloc[:, 0].corr(joined.iloc[:, 1]))
+                    if pd.notna(c_val):
+                        corrs[other_etf] = round(c_val, 3)
+        s_feat["resid_corr_21d"] = corrs
 
     def _gauge(sym: str) -> Tuple[Optional[float], Optional[float]]:
         df = daily_map.get(sym)
@@ -631,6 +714,7 @@ def fetch_market_snapshot(
         "data_source": "LIVE_YFINANCE" if daily_map else "UNAVAILABLE",
         "macro": macro,
         "informational_macro_gauges": info_macro,
+        "sector_etfs": sector_etfs_data,
         "tickers": tickers_data,
         "watchlists": wl,
     }

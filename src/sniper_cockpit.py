@@ -18,7 +18,12 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, Optional, Tuple
 
-# Validated 12-Instrument Sniper Universe
+from src.sector_rotation import TICKER_TO_SECTOR
+
+# Validated 15-Instrument Sector-Balanced Sniper Universe:
+#   - Tier 1 (Core Profit Drivers): MES, MNQ, SPY (-> MES), QQQ (-> MNQ), AMD, RKLB
+#   - Tier 2 (High-Quality Leaders & Non-Semi Sector Relays): MSFT, NVDA, ASTS, MU, XLF, IGV, XLE
+#   - Tier 3 (Catalyst / Big-Gap Only): AVGO, JPM (demoted from Tier 2 based on 60d 30m-ORB audit)
 SNIPER_UNIVERSE: List[Tuple[str, str, str]] = [
     ("MES", "Tier 1 (Core)", "SPY"),
     ("MNQ", "Tier 1 (Core)", "QQQ"),
@@ -30,8 +35,11 @@ SNIPER_UNIVERSE: List[Tuple[str, str, str]] = [
     ("NVDA", "Tier 2 (Leader)", "NVDA"),
     ("ASTS", "Tier 2 (Leader)", "ASTS"),
     ("MU", "Tier 2 (Leader)", "MU"),
-    ("JPM", "Tier 2 (Leader)", "JPM"),
+    ("XLF", "Tier 2 (Sector Relay)", "XLF"),
+    ("IGV", "Tier 2 (Sector Relay)", "IGV"),
+    ("XLE", "Tier 2 (Macro Relay)", "XLE"),
     ("AVGO", "Tier 3 (Catalyst)", "AVGO"),
+    ("JPM", "Tier 3 (Catalyst)", "JPM"),
 ]
 
 PERMANENT_24H_VETO_ASSETS = {
@@ -292,8 +300,10 @@ def evaluate_sniper_vetoes(
     event_blackout_active: bool,
     is_earnings_t1: bool = False,
     is_premarket: bool = False,
+    oil_chg_pct: float = 0.0,
+    sector_rule_6: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Evaluate all 6 Hard Cockpit v5.2 Veto Gates + Permanent 24h Asset Veto + Tier 3 AVGO gate."""
+    """Evaluate all 6 Hard Cockpit v5.2 Veto Gates + Permanent 24h Asset Veto + Tier 3 gate + Rule 6."""
     tk = ticker.upper()
     is_long = direction.upper() == "LONG"
     vetoes: List[str] = []
@@ -321,8 +331,14 @@ def evaluate_sniper_vetoes(
     if not is_premarket and (rvol is None or rvol < 1.20):
         vetoes.append(f"GATE_4_LOW_RVOL: ToD RVOL {rvol if rvol is not None else 0:.2f}x < 1.20x minimum.")
 
-    # Gate 5: Dual Market Leader VWAP Gate
-    if not (spy_aligned and qqq_aligned):
+    # Gate 5: Dual Market Leader VWAP Gate (with XLE geopolitical oil-shock exception)
+    xle_oil_exception = (
+        tk == "XLE"
+        and is_long
+        and oil_chg_pct >= 2.5
+        and (is_premarket or (rvol or 0.0) >= 1.50)
+    )
+    if not (spy_aligned and qqq_aligned) and not xle_oil_exception:
         vetoes.append("GATE_5_DUAL_LEADER_VWAP: Requires BOTH SPY and QQQ aligned with trade direction.")
 
     # Gate 6: Asymmetric Short Gate & Event Blackout
@@ -331,10 +347,14 @@ def evaluate_sniper_vetoes(
     if event_blackout_active:
         vetoes.append("GATE_6_EVENT_BLACKOUT: Tier-1 macro blackout window active.")
 
-    # Tier 3 Catalyst / Big-Gap Gate (AVGO)
+    # Tier 3 Catalyst / Big-Gap Gate (AVGO, JPM)
     if "Tier 3" in tier:
         if not (is_earnings_t1 or (abs(gap_pct) >= 0.50 and (is_premarket or (rvol or 0.0) >= 1.50))):
             vetoes.append("TIER_3_CATALYST_GATE: Requires Earnings T+1 or |Gap| >= 0.50% + RVOL >= 1.5x.")
+
+    # Two-Sided Blind-Spot Rule #6 (Sector Exhaustion Stall / Capitulation Squeeze Veto)
+    if sector_rule_6 and sector_rule_6.get("triggered"):
+        vetoes.append(f"{sector_rule_6.get('code')}: {sector_rule_6.get('reason')}")
 
     return {
         "vetoed": len(vetoes) > 0,
@@ -350,9 +370,17 @@ def build_cockpit_v5_2_payload(
     generated_at: Dict[str, Any],
     ledger: Optional[Dict[str, Any]] = None,
     feedback: Optional[Dict[str, Any]] = None,
+    sector_rotation: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Build complete Cockpit v5.2 TradingView Sync, Auto-Ranked 12-Ticker Table & Top 1-2 Focus."""
+    """Build complete Cockpit v5.2 TradingView Sync, Auto-Ranked 15-Ticker Table & Top 1-2 Focus."""
     tickers = snapshot.get("tickers", {})
+    sec_etfs = snapshot.get("sector_etfs", {})
+    sec_map = {
+        row["sector_etf"]: row
+        for row in ((sector_rotation or {}).get("ranked_sectors") or [])
+    }
+    win_sec = (sector_rotation or {}).get("winning_sector_today") or {}
+    oil_chg = float(macro.get("oil_chg_pct") or 0.0)
     regime_key = regime.get("regime_key", "stress_bear")
     gex_sign = str(macro.get("spy_gex_sign", "NEGATIVE")).upper()
     tv_gex = "Positive GEX" if gex_sign == "POSITIVE" else "Negative GEX"
@@ -366,7 +394,8 @@ def build_cockpit_v5_2_payload(
     et_hour = int(generated_at.get("et_hour", 9))
     et_min = int(generated_at.get("et_minute", 15))
     et_mins = et_hour * 60 + et_min
-    is_premarket = et_mins < 570  # Before 09:30 AM ET
+    # Pre-market (<09:30 ET) OR post-close EOD planning (>=16:00 ET for next session)
+    is_premarket = (et_mins < 570) or (et_mins >= 960)
 
     spy_f = tickers.get("SPY", {})
     qqq_f = tickers.get("QQQ", {})
@@ -406,7 +435,7 @@ def build_cockpit_v5_2_payload(
 
     ranked: List[Dict[str, Any]] = []
     for display_sym, tier, source_sym in SNIPER_UNIVERSE:
-        feat = tickers.get(source_sym)
+        feat = tickers.get(source_sym) or sec_etfs.get(source_sym)
         if not feat or feat.get("data_status") != "OK" or feat.get("price") is None:
             continue
 
@@ -443,6 +472,26 @@ def build_cockpit_v5_2_payload(
         qqq_al = qqq_bull if is_long else (not qqq_bull)
         is_earn_t1 = display_sym.upper() in earn_t1_set or source_sym.upper() in earn_t1_set
 
+        sec_cluster = TICKER_TO_SECTOR.get(display_sym.upper()) or TICKER_TO_SECTOR.get(source_sym.upper())
+        sec_row = sec_map.get(sec_cluster) if sec_cluster else None
+        sec_flow_sc = 0
+        sec_r6: Optional[Dict[str, Any]] = None
+        if sec_row:
+            if is_long:
+                sec_flow_sc = int(sec_row.get("inflow_score_long") or 0)
+                sec_r6 = (sec_row.get("long_detail") or {}).get("rule_6")
+            else:
+                sec_flow_sc = int(sec_row.get("outflow_score_short") or 0)
+                sec_r6 = (sec_row.get("short_detail") or {}).get("rule_6")
+        aligned_win_sec = bool(
+            win_sec.get("status") == "ACTIONABLE_SECTOR_FOCUS"
+            and win_sec.get("direction") == direction
+            and (
+                sec_cluster == win_sec.get("sector_etf")
+                or display_sym.upper() in (win_sec.get("sniper_focus_candidates") or [])
+            )
+        )
+
         sc = compute_sniper_score(
             direction=direction,
             gap_pct=gap_pct,
@@ -477,6 +526,8 @@ def build_cockpit_v5_2_payload(
             event_blackout_active=event_blk,
             is_earnings_t1=is_earn_t1,
             is_premarket=is_premarket,
+            oil_chg_pct=oil_chg,
+            sector_rule_6=sec_r6,
         )
 
         # Projected entry/stop (ORB Midpoint when formed, else projected 0.35 * Daily ATR half-ORB proxy)
@@ -506,6 +557,9 @@ def build_cockpit_v5_2_payload(
                 "ticker": display_sym,
                 "source_proxy": source_sym,
                 "tier": tier,
+                "sector_cluster": sec_cluster,
+                "sector_flow_score": sec_flow_sc,
+                "aligned_with_winning_sector": aligned_win_sec,
                 "sniper_score": sc["total_score"],
                 "grade": "VETO" if veto["vetoed"] else sc["grade"],
                 "raw_grade": sc["grade"],
@@ -537,7 +591,15 @@ def build_cockpit_v5_2_payload(
             }
         )
 
-    ranked.sort(key=lambda x: (x["eligible_sniper_focus"], x["sniper_score"]), reverse=True)
+    ranked.sort(
+        key=lambda x: (
+            x["eligible_sniper_focus"],
+            x["sniper_score"],
+            x["aligned_with_winning_sector"],
+            x["sector_flow_score"],
+        ),
+        reverse=True,
+    )
     for idx, row in enumerate(ranked, 1):
         row["rank"] = idx
 

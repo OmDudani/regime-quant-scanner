@@ -59,23 +59,27 @@ def find_browser() -> str:
 
 
 def _render_once(browser: str, html_file: Path, pdf_file: Path) -> None:
-    cmd = [
-        browser,
-        "--headless=new",
-        "--disable-gpu",
-        "--no-sandbox",
-        "--disable-dev-shm-usage",
-        "--no-pdf-header-footer",
-        "--run-all-compositor-stages-before-draw",
-        "--virtual-time-budget=5000",
-        f"--print-to-pdf={pdf_file}",
-        html_file.resolve().as_uri(),
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    if proc.returncode != 0 or not pdf_file.exists() or pdf_file.stat().st_size == 0:
-        raise RuntimeError(
-            f"Headless PDF render failed (exit {proc.returncode}): {(proc.stderr or proc.stdout)[:300]}"
-        )
+    with tempfile.TemporaryDirectory() as profile_dir:
+        cmd = [
+            browser,
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--no-first-run",
+            "--no-default-browser-check",
+            f"--user-data-dir={profile_dir}",
+            "--no-pdf-header-footer",
+            "--run-all-compositor-stages-before-draw",
+            "--virtual-time-budget=5000",
+            f"--print-to-pdf={pdf_file}",
+            html_file.resolve().as_uri(),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if proc.returncode != 0 or not pdf_file.exists() or pdf_file.stat().st_size == 0:
+            raise RuntimeError(
+                f"Headless PDF render failed (exit {proc.returncode}): {(proc.stderr or proc.stdout)[:300]}"
+            )
 
 
 def _detect_pages(pdf_file: Path) -> Tuple[Dict[str, str], int]:

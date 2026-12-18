@@ -117,15 +117,20 @@ def test_gitignore_and_workflow_state_hygiene():
 
 def test_seed_weights_and_watchlists():
     state = load_state(SEED_STATE_PATH)
-    assert state["rulebook_version"] == "3.0"
+    assert state["rulebook_version"] == "3.4"
     for reg, vec in state["weights"].items():
         ok, msg = validate_weights_vector(vec, max_single=0.25)
         assert ok, f"Regime {reg} failed weight validation: {msg}"
     assert state["weights"]["stress_bear"]["sentiment"] == pytest.approx(0.05)
+    assert state["weights"]["baseline"]["rs_alpha"] == pytest.approx(0.11)
+    assert state["weights"]["trend_up"]["rs_alpha"] == pytest.approx(0.14)
+    assert state["weights"]["stress_bear"]["rs_alpha"] == pytest.approx(0.08)
+    assert state["weights"]["ranging_chop"]["rs_alpha"] == pytest.approx(0.05)
 
     wl = get_watchlists(state)
     assert len(wl["core"]) == 26
-    assert len(wl["secondary"]) == 21
+    assert len(wl["secondary"]) == 22
+    assert "IGV" in wl["secondary"] and "XLF" in wl["secondary"] and "XLE" in wl["secondary"]
     assert wl["informational_macro_only"] == ["^NSEI", "^BSESN", "^NSEBANK", "^INDIAVIX", "INR=X"]
     for info_sym in wl["informational_macro_only"]:
         assert info_sym not in wl["active_tradeable"]
@@ -295,7 +300,7 @@ def test_post_mortem_and_walk_forward_guardrails(tmp_path: Path):
     r_ok = run_walk_forward_calibration("stress_bear", st_file, db_file, log_file, trades=good_trades, commit=True)
     assert r_ok["approved"] is True and r_ok["wfe_ratio"] >= 0.60
     new_st = load_state(st_file)
-    assert new_st["rulebook_version"] == "3.1"
+    assert new_st["rulebook_version"] == "3.5"
     new_w = new_st["weights"]["stress_bear"]
     assert new_w["sentiment"] <= 0.05 + 1e-6
     assert sum(new_w.values()) == pytest.approx(1.0, abs=1e-4)
@@ -581,7 +586,8 @@ def test_v302_wf_validated_upgrades_and_bug_fixes():
         },
     }
     scored = score_market_snapshot(snap_mixed, state)
-    assert scored["engine_revision"] == "3.0.2-wf-validated"
+    assert scored["engine_revision"] == "3.4.0-two-sided-sector-engine"
+    assert "sector_rotation" in scored
     assert any(s["ticker"] == "MU" and s["direction"] == "LONG" for s in scored["actionable_setups"])
     assert not any(s["ticker"] == "IBIT" for s in scored["actionable_setups"])
     assert any(m["ticker"] == "IBIT" for m in scored["macro_context_24h_assets"])
@@ -606,6 +612,84 @@ def test_v302_wf_validated_upgrades_and_bug_fixes():
     acct_l = classify_account_structure("LONG", "SINGLE_LEG_LONG_CALL", 97.0, 103.0, state)
     f_fade = _compute_ten_factors({"ticker": "AAPL", "price": 97.0, "adx_14": 16.0, "chop_14": 60.0, "kaufman_er_10": 0.2, "rvol": 1.3, "rs_vs_spy_20d_pct": 1.0, "vwap": 98.0, "sma_20": 100.0, "sma_50": 95.0}, "LONG", "RANGE_EDGE_FADE", {"vix": 15.0, "vix3m": 17.0, "vix_ratio": 0.88, "spy_gex_sign": "POSITIVE", "rsp_chg_pct": 0.0, "hyg_chg_pct": 0.0, "dxy_chg_pct": 0.0, "oil_chg_pct": 0.0}, r_chop, 2.0, acct_l)
     assert f_fade["structure"] >= 85.0
+
+
+def test_two_sided_sector_rotation_rule6_and_15_ticker_universe():
+    from src.sector_rotation import (
+        build_sector_rotation_payload,
+        evaluate_blind_spot_rule_6,
+    )
+    from src.sniper_cockpit import SNIPER_UNIVERSE, evaluate_sniper_vetoes
+
+    # 1. Verify 15-Instrument Sector-Balanced Sniper Universe (XLF/IGV/XLE Tier 2; AVGO/JPM Tier 3)
+    assert len(SNIPER_UNIVERSE) == 15
+    u_map = {sym: tier for sym, tier, _ in SNIPER_UNIVERSE}
+    assert "Tier 2" in u_map["XLF"] and "Tier 2" in u_map["IGV"] and "Tier 2" in u_map["XLE"]
+    assert "Tier 3" in u_map["JPM"] and "Tier 3" in u_map["AVGO"]
+
+    # XLE geopolitical oil-shock exception passes Dual-Leader Gate 5 when Oil >= +2.5% & RVOL >= 1.5x
+    v_xle_oil = evaluate_sniper_vetoes(
+        "XLE", u_map["XLE"], "LONG", gap_pct=0.90, outside_pd=True, regime_key="trend_up",
+        orb_atr_ratio=0.35, day_atr_pct=40.0, rvol=1.75, spy_aligned=True, qqq_aligned=False,
+        pdc=60.0, sma20=58.0, event_blackout_active=False, oil_chg_pct=3.1,
+    )
+    assert not v_xle_oil["vetoed"]
+
+    # JPM without catalyst or >=0.50% gap is blocked by Tier 3 Catalyst Gate
+    v_jpm_flat = evaluate_sniper_vetoes(
+        "JPM", u_map["JPM"], "LONG", gap_pct=0.25, outside_pd=True, regime_key="trend_up",
+        orb_atr_ratio=0.35, day_atr_pct=40.0, rvol=1.30, spy_aligned=True, qqq_aligned=True,
+        pdc=300.0, sma20=295.0, event_blackout_active=False,
+    )
+    assert v_jpm_flat["vetoed"] and any("TIER_3_CATALYST_GATE" in r for r in v_jpm_flat["reasons"])
+
+    # 2. Blind-Spot Rule 6A (Long Exhaustion Stall) & Rule 6B (Short Capitulation Squeeze)
+    r6a = evaluate_blind_spot_rule_6(
+        {"chg_pct": 0.30, "ret_5d_pct": 10.1, "resid_z_5d": 2.1, "gap_pct": 0.05, "price": 470.0, "prev_close": 469.8, "atr_14": 15.0, "rvol": 0.95},
+        "LONG", {"vix_chg_pct": -1.0, "spy_vrp_pts": 2.0},
+    )
+    assert r6a["triggered"] and r6a["code"] == "RULE_6A_LONG_IGNITION_STALL"
+
+    r6b = evaluate_blind_spot_rule_6(
+        {"chg_pct": -1.0, "ret_5d_pct": -9.5, "resid_z_5d": -2.2, "gap_pct": 0.40, "price": 100.0, "prev_close": 99.6, "atr_14": 4.0, "rvol": 1.4, "vwap": 99.2},
+        "SHORT", {"vix_chg_pct": -8.0, "spy_vrp_pts": -1.0},
+    )
+    assert r6b["triggered"] and r6b["code"] == "RULE_6B_SHORT_SQUEEZE_TRAP"
+
+    # 3. Two-Sided Sector Engine (75% Leading / 25% Context, direction-agnostic Inflow vs Outflow)
+    snap_rot = {
+        "macro": {
+            "us10y_yield": 4.99, "us10y_chg_pct": 0.60, "oil_chg_pct": 2.8, "dxy_chg_pct": -0.5,
+            "vix_chg_pct": -9.5, "vix_ratio": 0.89, "hyg_chg_pct": 0.55, "tlt_chg_pct": -0.40,
+            "spy_call_wall": 720.0, "spy_put_wall": 670.0, "spy_gex_sign": "POSITIVE",
+        },
+        "tickers": {
+            "SPY": {"data_status": "OK", "price": 726.0, "atr_14": 12.0},
+            "MSFT": {"data_status": "OK", "price": 451.0, "gap_pct": 1.3, "chg_pct": 2.8},
+            "PANW": {"data_status": "OK", "price": 486.0, "gap_pct": 3.2, "chg_pct": 4.4},
+            "PLTR": {"data_status": "OK", "price": 203.0, "gap_pct": 0.9, "chg_pct": 4.5},
+        },
+        "sector_etfs": {
+            "SMH": {"data_status": "OK", "price": 470.0, "prev_close": 468.0, "chg_pct": 0.43, "gap_pct": 0.05, "ret_5d_pct": 10.1, "atr_14": 16.0, "rvol": 0.95, "adx_14": 34.0, "resid_z_1d": 0.1, "resid_z_5d": 2.1, "dollar_vol_m": 4000.0, "dv_ema10_m": 4500.0, "resid_corr_21d": {"IGV": -0.27, "XLE": -0.38}},
+            "IGV": {"data_status": "OK", "price": 104.2, "prev_close": 101.2, "chg_pct": 2.94, "gap_pct": 1.15, "ret_5d_pct": 5.2, "atr_14": 3.1, "rvol": 1.72, "adx_14": 28.0, "resid_z_1d": 1.3, "resid_z_5d": 1.1, "dollar_vol_m": 1500.0, "dv_ema10_m": 900.0, "resid_corr_21d": {"SMH": -0.27}},
+            "XLE": {"data_status": "OK", "price": 60.1, "prev_close": 58.7, "chg_pct": 2.32, "gap_pct": 1.10, "ret_5d_pct": 3.1, "atr_14": 1.8, "rvol": 1.65, "adx_14": 26.0, "resid_z_1d": 1.2, "resid_z_5d": 0.8, "dollar_vol_m": 2600.0, "dv_ema10_m": 1800.0, "resid_corr_21d": {"SMH": -0.38}},
+            "XLV": {"data_status": "OK", "price": 175.0, "prev_close": 178.0, "chg_pct": -1.68, "gap_pct": -0.95, "ret_5d_pct": -2.4, "atr_14": 2.8, "rvol": 1.45, "adx_14": 25.0, "resid_z_1d": -1.1, "resid_z_5d": -0.9, "dollar_vol_m": 1400.0, "dv_ema10_m": 1000.0, "resid_corr_21d": {"SMH": -0.79}},
+        },
+    }
+    rot = build_sector_rotation_payload(snap_rot, {"regime_key": "trend_up"})
+    assert rot["leading_weight_pct"] == 75 and rot["context_weight_pct"] == 25
+    assert rot["prior_5d_ignition_leader"] == "SMH" and rot["ignition_leader_stalling"] is True
+    assert rot["top_inflow_long"]["sector_etf"] in {"IGV", "XLE"}
+    assert rot["top_inflow_long"]["score"] >= 75
+    assert rot["top_outflow_short"] is not None
+    assert rot["winning_sector_today"]["status"] == "ACTIONABLE_SECTOR_FOCUS"
+    assert rot["winning_sector_today"]["direction"] == "LONG"
+    assert len(rot["winning_sector_today"]["orb_invalidation_checklist"]) == 5
+
+    # State 3 Range-Chop forces STAND_ASIDE
+    rot_chop = build_sector_rotation_payload(snap_rot, {"regime_key": "ranging_chop"})
+    assert rot_chop["winning_sector_today"]["direction"] == "STAND_ASIDE"
+
 
 
 

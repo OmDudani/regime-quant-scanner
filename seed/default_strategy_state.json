@@ -1,5 +1,5 @@
 {
-  "rulebook_version": "3.0",
+  "rulebook_version": "3.4",
   "last_calibrated_utc": "2026-01-01T00:00:00+00:00",
   "learning_guardrails": {
     "walk_forward_train_sessions": 60,
@@ -23,39 +23,39 @@
   "weights": {
     "baseline": {
       "vol_gex_vrp": 0.16,
-      "macro": 0.14,
+      "macro": 0.12,
       "cross_asset": 0.11,
       "structure": 0.11,
       "regime_chop": 0.10,
       "internals": 0.09,
       "sentiment": 0.09,
-      "rs_alpha": 0.08,
+      "rs_alpha": 0.11,
       "order_flow": 0.07,
-      "exec_rr": 0.05
+      "exec_rr": 0.04
     },
     "trend_up": {
       "vol_gex_vrp": 0.14,
-      "macro": 0.11,
+      "macro": 0.09,
       "cross_asset": 0.09,
       "structure": 0.13,
       "regime_chop": 0.10,
       "internals": 0.10,
       "sentiment": 0.09,
-      "rs_alpha": 0.11,
+      "rs_alpha": 0.14,
       "order_flow": 0.08,
-      "exec_rr": 0.05
+      "exec_rr": 0.04
     },
     "stress_bear": {
       "vol_gex_vrp": 0.20,
-      "macro": 0.18,
+      "macro": 0.16,
       "cross_asset": 0.14,
       "structure": 0.09,
       "regime_chop": 0.07,
       "internals": 0.11,
       "sentiment": 0.05,
-      "rs_alpha": 0.05,
+      "rs_alpha": 0.08,
       "order_flow": 0.06,
-      "exec_rr": 0.05
+      "exec_rr": 0.04
     },
     "ranging_chop": {
       "vol_gex_vrp": 0.18,
@@ -64,9 +64,9 @@
       "structure": 0.14,
       "regime_chop": 0.15,
       "internals": 0.08,
-      "sentiment": 0.12,
+      "sentiment": 0.11,
       "rs_alpha": 0.05,
-      "order_flow": 0.06,
+      "order_flow": 0.07,
       "exec_rr": 0.08
     }
   },
@@ -105,7 +105,7 @@
       "GEV", "CEG", "CCJ", "RTX",
       "XLE", "FCX", "SLV",
       "COST", "WMT",
-      "AVGO", "TSM", "SMH",
+      "AVGO", "TSM", "SMH", "IGV",
       "TLT", "HYG", "IWM"
     ],
     "standby_pool": [],

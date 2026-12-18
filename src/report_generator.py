@@ -114,6 +114,11 @@ def synthesize_narrative(scored: Dict[str, Any], headlines: List[Dict[str, str]]
         "generated_at": scored["generated_at"],
         "regime": scored["regime"],
         "macro": scored["macro"],
+        "sector_rotation_summary": {
+            "winning_sector_today": (scored.get("sector_rotation") or {}).get("winning_sector_today"),
+            "top_inflow_long": (scored.get("sector_rotation") or {}).get("top_inflow_long"),
+            "top_outflow_short": (scored.get("sector_rotation") or {}).get("top_outflow_short"),
+        },
         "informational_macro_gauges": scored.get("informational_macro_gauges", {}),
         "actionable_setups": scored.get("actionable_setups", [])[:5],
         "vetoed_setups": scored.get("vetoed_setups", [])[:5],
@@ -153,6 +158,21 @@ def render_broadsheet_html(scored: Dict[str, Any], nar: Dict[str, Any]) -> str:
     reg = scored["regime"]
     macro = scored["macro"]
     info = scored.get("informational_macro_gauges", {}).get("gauges", {})
+    sec_rot = scored.get("sector_rotation") or {}
+    win_sec = sec_rot.get("winning_sector_today") or {}
+    in_sec = sec_rot.get("top_inflow_long") or {}
+    out_sec = sec_rot.get("top_outflow_short") or {}
+    sec_html = ""
+    if win_sec:
+        sec_html = (
+            f"<h2>Two-Sided Daily Sector-Selection Engine (75% Leading / 25% Context)</h2>"
+            f"<section class='card'>"
+            f"<p><strong>Winning Directional Sector Call:</strong> <span class='mono navy'>{_e(win_sec.get('sector_etf') or 'STAND ASIDE')} "
+            f"({_e(win_sec.get('direction'))} · {_e(win_sec.get('score'))}/100 · Risk {_e(win_sec.get('risk_tier'))})</span> — {_e(win_sec.get('rationale'))}</p>"
+            f"<p class='mono muted'>#1 Inflow LONG: {_e(in_sec.get('sector_etf'))} ({_e(in_sec.get('score'))}/100, RVOL {_e(in_sec.get('rvol'))}x) | "
+            f"#1 Outflow SHORT: {_e(out_sec.get('sector_etf'))} ({_e(out_sec.get('score'))}/100, RVOL {_e(out_sec.get('rvol'))}x)</p>"
+            f"</section>"
+        )
 
     cat_html = "".join(
         f"<article class='card'><h3>{_e(c.get('title'))} <span class='mono muted'>({_e(c.get('timing_dual'))})</span></h3>"
@@ -218,6 +238,7 @@ def render_broadsheet_html(scored: Dict[str, Any], nar: Dict[str, Any]) -> str:
     <div class="kpi"><div class="muted">SMH / RSP</div><strong>{_e(macro.get('smh_chg_pct'))}% / {_e(macro.get('rsp_chg_pct'))}%</strong></div>
   </section>
   <h2>Major Catalysts (What Happened · Why · Signals)</h2>{cat_html}
+  {sec_html}
   <h2>How the Market Gears Connect (Two-Way)</h2><section class="card"><table><thead><tr><th>Channel</th><th>Into US Equities</th><th>US Ripple Globally</th></tr></thead><tbody>{gears_html}</tbody></table></section>
   <h2>Actionable Setups</h2><section class="card"><table><thead><tr><th>Ticker</th><th>Score</th><th>Trigger / Stop / T1</th><th>Account Tag</th></tr></thead><tbody>{setups_html}</tbody></table></section>
   <h2>Hard Pre-Trade Veto Blocks</h2><section class="card"><table><thead><tr><th>Ticker</th><th>Score</th><th>Triggered Gates</th></tr></thead><tbody>{veto_html}</tbody></table></section>

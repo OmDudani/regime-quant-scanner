@@ -89,13 +89,13 @@ def send_backup_email(
     force: bool = False,
     dry_run: bool = False,
 ) -> Dict[str, Any]:
-    payload = json.loads(payload_path.read_text(encoding="utf-8"))
+    payload = json.loads(payload_path.read_text(encoding="utf-8-sig"))
     session_date = str(payload.get("generated_at", {}).get("session_date", ""))
 
     feedback_data: Optional[Dict[str, Any]] = None
     if feedback_path and feedback_path.exists():
         try:
-            feedback_data = json.loads(feedback_path.read_text(encoding="utf-8"))
+            feedback_data = json.loads(feedback_path.read_text(encoding="utf-8-sig"))
         except Exception:
             feedback_data = None
 
