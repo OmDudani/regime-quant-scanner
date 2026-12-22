@@ -414,6 +414,26 @@ def build_cockpit_v5_2_payload(
     qqq_gex = qqq_f.get("options_gex") or {}
     event_blk = bool(macro.get("event_blackout_active", False))
 
+    def _index_gamma_entry(feat_d: Dict[str, Any], gex_d: Dict[str, Any], fallback_cw: float = 0.0, fallback_pw: float = 0.0) -> Dict[str, Any]:
+        px = feat_d.get("price")
+        vw = feat_d.get("vwap")
+        return {
+            "spot": round(float(px), 2) if px is not None else None,
+            "gap_pct": round(float(feat_d["gap_pct"]), 2) if feat_d.get("gap_pct") is not None else (
+                round(float(feat_d["chg_pct"]), 2) if feat_d.get("chg_pct") is not None else None
+            ),
+            "ref_vwap": round(float(vw), 2) if vw is not None else None,
+            "pdh": round(float(feat_d["pdh"]), 2) if feat_d.get("pdh") is not None else None,
+            "pdc": round(float(feat_d["prev_close"]), 2) if feat_d.get("prev_close") is not None else None,
+            "pdl": round(float(feat_d["pdl"]), 2) if feat_d.get("pdl") is not None else None,
+            "sma_20": round(float(feat_d["sma_20"]), 2) if feat_d.get("sma_20") is not None else None,
+            "atr_14": round(float(feat_d["atr_14"]), 2) if feat_d.get("atr_14") is not None else None,
+            "call_wall": gex_d.get("call_wall") or fallback_cw or 0.0,
+            "put_wall": gex_d.get("put_wall") or fallback_pw or 0.0,
+            "net_gex_billions": gex_d.get("net_gex_billions"),
+            "gex_sign": gex_d.get("gex_sign") or gex_sign,
+        }
+
     tv_sync = {
         "indicator_version": "Intraday Trading Cockpit v5.2 [Sniper Quality Edition]",
         "regime_state": tv_regime,
@@ -422,6 +442,10 @@ def build_cockpit_v5_2_payload(
         "spy_put_wall": spy_gex.get("put_wall") or macro.get("spy_put_wall") or 0.0,
         "qqq_call_wall": qqq_gex.get("call_wall") or 0.0,
         "qqq_put_wall": qqq_gex.get("put_wall") or 0.0,
+        "index_gamma_map": {
+            "spy": _index_gamma_entry(spy_f, spy_gex, macro.get("spy_call_wall") or 0.0, macro.get("spy_put_wall") or 0.0),
+            "qqq": _index_gamma_entry(qqq_f, qqq_gex),
+        },
         "event_blackout_active": event_blk,
         "account_equity_usd": round(equity, 2),
         "standard_1r_usd": full_1r,
@@ -628,6 +652,34 @@ def build_cockpit_v5_2_payload(
         if sym in tickers
     ]
 
+    # Deduplicated Exception Watchlist (pairs SPY/MES and QQQ/MNQ into 13 unique underlyings)
+    pair_labels = {"SPY": "SPY (MES)", "QQQ": "QQQ (MNQ)"}
+    deduped_rows: List[Dict[str, Any]] = []
+    seen_underlyings = set()
+    for row in ranked:
+        src_u = row["source_proxy"]
+        if src_u in seen_underlyings:
+            continue
+        seen_underlyings.add(src_u)
+        d_row = dict(row)
+        d_row["display_instrument"] = pair_labels.get(src_u, row["ticker"])
+        deduped_rows.append(d_row)
+    for d_idx, d_row in enumerate(deduped_rows, 1):
+        d_row["deduped_rank"] = d_idx
+
+    eligible_deduped = [r for r in deduped_rows if r["eligible_sniper_focus"]]
+    near_miss_deduped = [
+        r for r in deduped_rows
+        if (not r["eligible_sniper_focus"])
+        and r["sniper_score"] >= 55
+        and (r["veto"].get("veto_count", 0) <= 1)
+    ]
+    cockpit_veto_tally: Dict[str, List[str]] = {}
+    for r in deduped_rows:
+        for reason in (r["veto"].get("reasons") or []):
+            code = reason.split(":", 1)[0].strip()
+            cockpit_veto_tally.setdefault(code, []).append(r["display_instrument"])
+
     stand_aside = (regime_key == "ranging_chop" and not any(r["is_earnings_t1"] for r in top_focus)) or len(top_focus) == 0
 
     return {
@@ -635,6 +687,13 @@ def build_cockpit_v5_2_payload(
         "edition": "Sniper Quality Edition",
         "tradingview_sync": tv_sync,
         "ranked_watchlist": ranked,
+        "deduped_exception_watchlist": {
+            "unique_instrument_count": len(deduped_rows),
+            "eligible_setups": eligible_deduped,
+            "near_miss_setups": near_miss_deduped,
+            "veto_gate_tally": cockpit_veto_tally,
+            "all_unique_rows": deduped_rows,
+        },
         "top_sniper_focus": [] if stand_aside else top_focus,
         "no_sniper_orb_today": stand_aside,
         "stand_aside_banner": "NO SNIPER ORB TRADES TODAY — STAND ASIDE" if stand_aside else None,

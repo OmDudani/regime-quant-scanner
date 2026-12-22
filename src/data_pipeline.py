@@ -619,17 +619,34 @@ def fetch_market_snapshot(
         s_feat["resid_corr_21d"] = corrs
 
     def _gauge(sym: str) -> Tuple[Optional[float], Optional[float]]:
+        # Single Source of Truth (SSOT): reuse canonical ticker/sector feature values
+        # when available so macro["smh_chg_pct"] etc. can NEVER diverge from tickers_data[sym].
+        for src_map in (tickers_data, sector_etfs_data):
+            feat = src_map.get(sym)
+            if feat and feat.get("data_status") == "OK" and feat.get("price") is not None:
+                return round(float(feat["price"]), 4), (
+                    round(float(feat["chg_pct"]), 2) if feat.get("chg_pct") is not None else None
+                )
         df = daily_map.get(sym)
         if df is None or df.empty or len(df) < 2:
             return None, None
         c = df["Close"].astype(float).dropna()
         if len(c) < 2:
             return None, None
-        last, prev = float(c.iloc[-1]), float(c.iloc[-2])
-        # Use latest 15m close for VIX if available
+        has_today_daily = _idx_ny_date(df.index[-1]) == ts["session_date"]
         idf = intraday_map.get(sym)
-        if idf is not None and not idf.empty:
+        has_today_intraday = (
+            idf is not None
+            and not idf.empty
+            and _idx_ny_date(idf.index[-1]) == ts["session_date"]
+        )
+        if has_today_intraday and not has_today_daily:
             last = float(idf["Close"].astype(float).iloc[-1])
+            prev = float(c.iloc[-1])
+        else:
+            last, prev = float(c.iloc[-1]), float(c.iloc[-2])
+            if idf is not None and not idf.empty and (has_today_intraday or not is_premarket):
+                last = float(idf["Close"].astype(float).iloc[-1])
         chg = ((last / prev) - 1.0) * 100.0 if prev != 0 else 0.0
         return round(last, 4), round(chg, 2)
 

@@ -674,9 +674,18 @@ def score_market_snapshot(
     actionable.sort(key=lambda x: x["total_score"], reverse=True)
     vetoed.sort(key=lambda x: x["total_score"], reverse=True)
 
+    # Pre-computed deterministic veto gate tally (SSOT: exact match to len(vetoed_setups))
+    veto_gate_tally: Dict[str, List[str]] = {}
+    for v_item in vetoed:
+        gates = (v_item.get("veto") or {}).get("triggered_gates") or []
+        for g_code in gates:
+            veto_gate_tally.setdefault(g_code, []).append(v_item["ticker"])
+    for g_code in veto_gate_tally:
+        veto_gate_tally[g_code] = sorted(dict.fromkeys(veto_gate_tally[g_code]))
+
     return {
         "rulebook_version": state["rulebook_version"],
-        "engine_revision": "3.4.0-two-sided-sector-engine",
+        "engine_revision": "3.4.1-ssot-execution-brief",
         "generated_at": ts,
         "data_source": snapshot.get("data_source", "UNKNOWN"),
         "regime": asdict(regime),
@@ -687,7 +696,8 @@ def score_market_snapshot(
         "macro_context_24h_assets": macro_context_24h,
         "stand_aside_cash_call": len(actionable) == 0,
         "actionable_setups": actionable[:10],
-        "vetoed_setups": vetoed[:10],
+        "vetoed_setups": vetoed,
+        "veto_gate_tally": veto_gate_tally,
         "summary_counts": {
             "scanned_tradeable": len(tickers) - len(macro_context_24h),
             "macro_context_24h_excluded": len(macro_context_24h),

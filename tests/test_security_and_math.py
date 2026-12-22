@@ -586,7 +586,7 @@ def test_v302_wf_validated_upgrades_and_bug_fixes():
         },
     }
     scored = score_market_snapshot(snap_mixed, state)
-    assert scored["engine_revision"] == "3.4.0-two-sided-sector-engine"
+    assert scored["engine_revision"] == "3.4.1-ssot-execution-brief"
     assert "sector_rotation" in scored
     assert any(s["ticker"] == "MU" and s["direction"] == "LONG" for s in scored["actionable_setups"])
     assert not any(s["ticker"] == "IBIT" for s in scored["actionable_setups"])
@@ -689,6 +689,57 @@ def test_two_sided_sector_rotation_rule6_and_15_ticker_universe():
     # State 3 Range-Chop forces STAND_ASIDE
     rot_chop = build_sector_rotation_payload(snap_rot, {"regime_key": "ranging_chop"})
     assert rot_chop["winning_sector_today"]["direction"] == "STAND_ASIDE"
+
+
+def test_ssot_fixes_no_truncation_dedup_and_gamma_map():
+    from src.sniper_cockpit import build_cockpit_v5_2_payload
+
+    state = load_state(SEED_STATE_PATH)
+    # 1. Verify >10 vetoed setups are NEVER truncated and veto_gate_tally matches 100%
+    tickers_12 = {}
+    for sym in ("SPY", "QQQ", "NVDA", "AMD", "MU", "MSFT", "AAPL", "META", "AMZN", "GOOG", "RKLB", "ASTS"):
+        tickers_12[sym] = {
+            "ticker": sym, "data_status": "OK", "price": 100.0, "prev_close": 101.0,
+            "pdh": 102.0, "pdl": 99.0, "chg_pct": -0.99, "gap_pct": -0.99,
+            "atr_14": 2.5, "sma_20": 102.0, "sma_50": 104.0, "rs_vs_spy_20d_pct": -1.0,
+            "rvol": 1.3, "vwap": 100.5, "last_15m_close": 100.0,
+            "adx_14": 15.0, "chop_14": 62.0, "kaufman_er_10": 0.25,
+            "intraday_bar_count": 1, "options_gex": {"call_wall": 105.0, "put_wall": 95.0, "net_gex_billions": 0.4, "gex_sign": "POSITIVE"},
+        }
+    snap = {
+        "generated_at": {"session_date": "2026-12-22", "et_hour": 8, "et_minute": 48, "et_iso": "2026-12-22T08:48:00-05:00", "at_iso": "2026-12-22T09:48:00-04:00", "dual_display": "08:48 AM ET / 09:48 AM AT"},
+        "data_source": "TEST",
+        "macro": {
+            "vix": 22.0, "vix_chg_pct": -6.0, "vix3m": 21.0, "vix_ratio": 1.05,
+            "spy_adx_14": 16.0, "spy_chop_14": 61.0, "spy_vrp_pts": 5.0, "spy_gex_sign": "POSITIVE",
+            "spy_call_wall": 105.0, "spy_put_wall": 95.0, "smh_chg_pct": 2.0,
+            "dxy_chg_pct": 0.1, "oil_chg_pct": 0.5, "hyg_chg_pct": 0.2, "rsp_chg_pct": 0.3,
+            "event_blackout_active": True, "minutes_to_tier1_event": 10,
+        },
+        "sector_etfs": {},
+        "tickers": tickers_12,
+    }
+    scored = score_market_snapshot(snap, state, runtime_context={"minutes_to_tier1_event": 10})
+    assert scored["summary_counts"]["hard_vetoed"] == 12
+    assert len(scored["vetoed_setups"]) == 12
+    assert "VETO_GATE_1_EVENT_BLACKOUT" in scored["veto_gate_tally"]
+    assert len(scored["veto_gate_tally"]["VETO_GATE_1_EVENT_BLACKOUT"]) == 12
+
+    # 2. Verify Cockpit v5.2 index_gamma_map has Ref VWAP & deduped_exception_watchlist merges SPY/MES & QQQ/MNQ
+    for extra in ("XLF", "IGV", "XLE", "AVGO", "JPM"):
+        tickers_12[extra] = dict(tickers_12["MSFT"], ticker=extra)
+    cp = build_cockpit_v5_2_payload(snap, scored["regime"], snap["macro"], snap["generated_at"])
+    gm = cp["tradingview_sync"]["index_gamma_map"]
+    assert gm["spy"]["ref_vwap"] == pytest.approx(100.5)
+    assert gm["spy"]["call_wall"] == pytest.approx(105.0)
+    assert gm["qqq"]["ref_vwap"] == pytest.approx(100.5)
+    dedup = cp["deduped_exception_watchlist"]
+    assert len(cp["ranked_watchlist"]) == 15
+    assert dedup["unique_instrument_count"] == 13
+    names = [r["display_instrument"] for r in dedup["all_unique_rows"]]
+    assert "SPY (MES)" in names and "QQQ (MNQ)" in names
+    assert "MES" not in names and "MNQ" not in names
+
 
 
 
